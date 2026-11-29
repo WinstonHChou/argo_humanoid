@@ -1,3 +1,6 @@
 [submodule "externals/hiwonder-servo-classic-sdk"]
 	path = externals/hiwonder-servo-classic-sdk
 	url = git@github.com:WinstonHChou/hiwonder-servo-classic-sdk.git
+[submodule "externals/argo_humanoid_rl"]
+	path = externals/argo_humanoid_rl
+	url = git@github.com:WinstonHChou/argo_humanoid_rl.git
