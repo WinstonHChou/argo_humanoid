@@ -231,7 +231,7 @@ def Xform "Robot" (
 
     def Xform "torso" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/body_asm.usdc@
+        references = @./meshes/body_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (-0.00554, -0.00297, 0.08915)
@@ -45219,7 +45219,7 @@ def Xform "Robot" (
 
     def Xform "left_hip" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/hip_left_asm.usdc@
+        references = @./meshes/hip_left_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (0.00243, -0.01825, 0.00947)
@@ -45687,7 +45687,7 @@ def Xform "Robot" (
 
     def Xform "right_hip" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/hip_right_asm.usdc@
+        references = @./meshes/hip_right_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (0.00243, 0.01825, 0.00947)
@@ -46202,7 +46202,7 @@ def Xform "Robot" (
 
     def Xform "left_thigh" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/thigh_asm.usdc@
+        references = @./meshes/thigh_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (-0.00001, 0.00137, -0.1312)
@@ -47094,7 +47094,7 @@ def Xform "Robot" (
 
     def Xform "right_thigh" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/thigh_asm.usdc@
+        references = @./meshes/thigh_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (-0.00001, 0.00137, -0.1312)
@@ -47986,7 +47986,7 @@ def Xform "Robot" (
 
     def Xform "left_shank" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/shank_asm.usdc@
+        references = @./meshes/shank_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (-0.00062, 0, -0.07006)
@@ -48762,7 +48762,7 @@ def Xform "Robot" (
 
     def Xform "right_shank" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/shank_asm.usdc@
+        references = @./meshes/shank_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (-0.00062, 0, -0.07006)
@@ -49538,7 +49538,7 @@ def Xform "Robot" (
 
     def Xform "left_ankle" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/ankle_u_joint.usdc@
+        references = @./meshes/ankle_u_joint.usdc@
     )
     {
         point3f physics:centerOfMass = (0, 0, 0)
@@ -49595,7 +49595,7 @@ def Xform "Robot" (
 
     def Xform "right_ankle" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/ankle_u_joint.usdc@
+        references = @./meshes/ankle_u_joint.usdc@
     )
     {
         point3f physics:centerOfMass = (0, 0, 0)
@@ -49651,7 +49651,7 @@ def Xform "Robot" (
 
     def Xform "left_feet" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/feet_asm.usdc@
+        references = @./meshes/feet_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (0.02164, 0, -0.01922)
@@ -50068,7 +50068,7 @@ def Xform "Robot" (
 
     def Xform "right_feet" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
-        references = @./assets/feet_asm.usdc@
+        references = @./meshes/feet_asm.usdc@
     )
     {
         point3f physics:centerOfMass = (0.02164, 0, -0.01922)
