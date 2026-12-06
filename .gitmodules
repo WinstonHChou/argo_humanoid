@@ -4,3 +4,6 @@
 [submodule "externals/argo_humanoid_rl"]
 	path = externals/argo_humanoid_rl
 	url = git@github.com:WinstonHChou/argo_humanoid_rl.git
+[submodule "externals/bno08x-linux-sdk"]
+	path = externals/bno08x-linux-sdk
+	url = git@github.com:WinstonHChou/bno08x-linux-sdk.git
