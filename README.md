@@ -1,0 +1,174 @@
+# argo_humanoid
+
+Python project for physical robot bring-up, calibration, and hardware interfacing for the **Argo 10-DOF biped** targeting [`externals/argo_humanoid_rl`](externals/argo_humanoid_rl) (Isaac Lab locomotion).
+
+Hardware stack:
+- **IMU:** Adafruit BNO085 over **Jetson Orin Nano 40-pin I²C** (`/dev/i2c-7`, `0x4A`, `HINTN=gpiochip0:105`, `NRST=gpiochip0:106`) via [`externals/bno08x-linux-sdk`](externals/bno08x-linux-sdk) (`bno08x_sdk`).
+- **Actuators:** 10× Hiwonder Classic Serial Bus servos (IDs `11–15` left leg, `21–25` right leg on `/dev/ttyACM0`) via [`externals/hiwonder-servo-classic-sdk`](externals/hiwonder-servo-classic-sdk) (`hiwonder_bus`).
+
+---
+
+## Project Layout
+
+```text
+argo_humanoid/
+├── pyproject.toml                       # PEP 621 package & `argo-setup` entry point
+├── configs/
+│   ├── robot.json                       # Jetson IMU pins, 10-servo joint map, RL task
+│   └── calibration/                     # Saved calibration reports (imu_calibration.json, ...)
+├── src/argo_humanoid/
+│   ├── config.py                        # RobotConfig, ImuConfig, ServoBusConfig, JointSpec
+│   ├── math_utils.py                    # Quaternions (w,x,y,z), ZYX Euler, projected gravity
+│   ├── imu/                             # Bno085I2cImu (bno08x_sdk) + software MockImu
+│   ├── calibration/imu.py               # CEVA Doc 1000-4044 calibrate, verify, probe, tare, mounting
+│   ├── servos/bus.py                    # HiwonderServoBus foundation (next phase)
+│   ├── rl/state.py                      # PhysicalObservation matching Isaac Lab Z-up conventions
+│   └── cli.py                           # Unified `argo-setup` CLI
+├── scripts/                             # Existing bench gait scripts
+├── tests/                               # Offline unit & CLI test suite
+└── externals/
+    ├── bno08x-linux-sdk/
+    ├── hiwonder-servo-classic-sdk/
+    └── argo_humanoid_rl/
+```
+
+---
+
+## Hardware Wiring Checklist (Jetson Orin Nano + Adafruit BNO085)
+
+> **Why I²C only?** On the Jetson Orin Nano Dev Kit carrier board (`P3768-A04`), every 40-pin header signal except the I²C pins (3 & 5) passes through a TI `TXB0108` level shifter, which conflicts with the Adafruit breakout's `BSS138 + 10 kΩ` pull-ups on SPI and native UART. Direct I²C on `/dev/i2c-7` is the validated wiring without extra buffer hardware.
+
+With power **OFF**:
+1. Ensure **both `PS0` and `PS1` solder bridges are open** (LOW at reset → I²C mode).
+2. Wire the breakout:
+
+| Adafruit BNO085 | Jetson Orin Nano 40-pin Header |
+| --- | --- |
+| `VIN` | Pin 1 (3.3 V) |
+| `GND` | Pin 6 (GND) |
+| `SDA` | Pin 3 (`/dev/i2c-7`) |
+| `SCL` | Pin 5 (`/dev/i2c-7`) |
+| `INT` (`HINTN`) | Pin 29 (`PQ.05` → `/dev/gpiochip0` offset `105`) |
+| `RST` (`NRST`) | Pin 31 (`PQ.06` → `/dev/gpiochip0` offset `106`, push-pull) |
+| `DI` (`SA0`) | Unconnected / default LOW (`0x4A`) |
+
+*(If `RST` is left unwired for manual reset, pass `--nrst -1` or set `"nrst_line_offset": -1` in `configs/robot.json`.)*
+
+---
+
+## Installation on Jetson Orin Nano (uv)
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and the native build headers for the C++/pybind11 submodules:
+
+```bash
+# 1. System dependencies for building the pybind11 SDKs
+sudo apt-get update
+sudo apt-get install -y python3-dev libgpiod-dev cmake ninja-build g++
+
+# 2. Sync the project environment via uv
+# Phase 1 (IMU only):
+uv sync --extra imu
+
+# Phase 1 + Phase 2 (IMU + Hiwonder servos):
+uv sync --extra hardware
+```
+
+*(For offline development / testing without hardware or native build tools, run `uv sync` alone — use `--mock` with any `uv run argo-setup imu ...` command. Both native submodules are wired as editable path sources in `[tool.uv.sources]` in `pyproject.toml`.)*
+
+---
+
+## Phase 1: IMU Calibration Runbook
+
+### 1. Probe the BNO085 over I²C
+Verify SH-2 boot advertisement, firmware version, oscillator type, and current FRS `0x2D3E` mounting rotation:
+
+```bash
+uv run argo-setup imu probe
+```
+
+### 2. Flash Argo's Mounting Orientation to FRS `0x2D3E`
+Argo's USD/RL torso frame (`assets/usd/robot.usda`, `/Robot/torso` crotch origin) is right-handed **FLU** (`+X` forward, `+Y` left, `+Z` up). The Adafruit BNO085 is physically mounted slightly forward on the crotch at `(+16.82 mm, 0, 0)` (`mounting_position_m = [0.01682, 0.0, 0.0]`) with:
+
+- Sensor **`+X` → Left** (`+Y_body`)
+- Sensor **`+Y` → Up** (`+Z_body`)
+- Sensor **`+Z` → Forward** (`+X_body`)
+
+This gives standard Hamilton `body ← sensor` quaternion `(w, x, y, z) = (+0.5, +0.5, +0.5, +0.5)` and CEVA SH-2 FRS `0x2D3E` quaternion `(Qw, Qx, Qy, Qz) = (+0.5, -0.5, -0.5, +0.5)` (pre-configured in `configs/robot.json`). Flash it once to the BNO085:
+
+```bash
+# Inspect current FRS 0x2D3E mounting on the hub
+uv run argo-setup imu mounting --show
+
+# Flash Argo's mounting from configs/robot.json (equivalent to --preset argo or --axes left up forward)
+uv run argo-setup imu mounting --apply-config
+```
+
+Once flashed, standing upright reports `accel ≈ (0, 0, +9.81) m/s²` and `projected_gravity ≈ (0, 0, -1)`.
+
+### 3. Run CEVA Doc 1000-4044 Dynamic Calibration
+For a biped with servos and metal near the torso, **`6dof` (`GAME_ROTATION_VECTOR`, accel + gyro)** is the default and recommended mode (avoids magnetic yaw jumps). Use `--mode 9dof` only away from metal/motors/PCs.
+
+```bash
+# Recommended 6-DOF calibration at safe 20 Hz I2C rate
+uv run argo-setup imu calibrate --mode 6dof --hz 20
+
+# Optional 9-DOF calibration (accel + gyro + mag), locking mag after flash save
+uv run argo-setup imu calibrate --mode 9dof --hz 20 --lock-mag-after-save
+```
+
+Follow the on-screen CEVA motions:
+1. **Accelerometer ("6-face cube"):** hold steady in 4–6 distinct orientations (~1–2 s each).
+2. **Gyroscope (zero-rate offset):** leave completely motionless on a flat surface (~2–3 s).
+3. **Magnetometer (9-DOF only):** slowly sweep ~180° and back around roll, pitch, and yaw away from metal/motors.
+
+Once accuracies hold at `HIGH` (or `MEDIUM`/`HIGH` for mag), press `Ctrl+C` (or pass `--auto-finish`) and confirm `[y/N]` to call `save_dcd_now()` **once** (protecting flash endurance). A JSON report is written to `configs/calibration/imu_calibration.json`.
+
+### 4. Power-Cycle & Verify Flash DCD Persistence
+Power-cycle the BNO085 (or reboot), place the robot upright and still, and verify:
+
+```bash
+uv run argo-setup imu verify --mode 6dof --duration 6
+```
+
+This checks that:
+- Accel & gyro start immediately at `MEDIUM`/`HIGH` accuracy (confirming DCD persisted across reset),
+- Stationary `|accel| ≈ 9.81 m/s²` and `|gyro| ≈ 0 rad/s`,
+- Upright `projected_gravity ≈ (0, 0, -1)` within tilt tolerance,
+- Zero I²C read/write errors and zero unexpected hub resets.
+
+### 5. Optional: Tare & Fresh DCD Reset
+
+```bash
+# Zero current standing pose (optionally persist to flash)
+uv run argo-setup imu tare --axes xyz --basis game_rotation_vector --persist
+
+# Clear active/persisted tare
+uv run argo-setup imu tare --clear
+
+# Erase flash DCD and reset hub if bad calibration was saved
+uv run argo-setup imu reset-dcd
+```
+
+---
+
+## Testing Without Hardware
+
+```bash
+# Sync dev environment (pytest + ruff, no native SDK build required)
+uv sync
+
+# Run the full unit + CLI test suite and linter
+uv run pytest
+uv run ruff check src tests
+
+# Dry-run any IMU command with the software simulator
+uv run argo-setup imu probe --mock
+uv run argo-setup imu calibrate --mock --auto-finish --hold-ready-s 0 --yes
+uv run argo-setup imu verify --mock --duration 1
+```
+
+---
+
+## Next Physical Setup Phases
+- **Phase 2 — Servo Bring-up & Calibration:** `argo-setup servo scan` (implemented foundation) → per-joint zero-offset, sign verification, safe angle limits, and crouch/home pose calibration saved to `configs/calibration/`.
+- **Phase 3 — RL Policy Runner:** Stream `PhysicalObservation` (`projected_gravity`, `base_ang_vel`, `joint_pos`, `joint_vel`) into policies exported from `externals/argo_humanoid_rl`.

@@ -1,0 +1,384 @@
+"""Command-line interface for Argo Humanoid physical setup and calibration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from .calibration.imu import (
+    apply_imu_tare,
+    configure_imu_mounting,
+    diagnose_imu,
+    probe_imu,
+    reset_imu_dcd,
+    run_imu_calibration,
+    verify_imu_calibration,
+)
+from .config import ImuConfig, RobotConfig, default_config_path, load_robot_config
+from .imu import AccuracyLevel, create_imu
+from .math_utils import (
+    ARGO_IMU_AXES,
+    MOUNTING_PRESETS,
+    euler_deg_to_quat,
+    resolve_mounting_preset,
+    sensor_axes_to_body_quat,
+)
+from .servos import HiwonderServoBus
+
+
+def _add_imu_hw_args(parser: argparse.ArgumentParser) -> None:
+    grp = parser.add_argument_group("IMU hardware overrides (defaults from robot.json)")
+    grp.add_argument("--i2c", dest="device_path", help="I2C device path (default: /dev/i2c-7)")
+    grp.add_argument(
+        "--address",
+        type=lambda s: int(s, 0),
+        help="7-bit I2C address, e.g. 0x4a or 0x4b",
+    )
+    grp.add_argument("--gpiochip", dest="gpio_chip_path", help="libgpiod chip (default: /dev/gpiochip0)")
+    grp.add_argument("--hintn", dest="hintn_line_offset", type=int, help="HINTN GPIO line offset (default: 105)")
+    grp.add_argument(
+        "--nrst",
+        dest="nrst_line_offset",
+        type=int,
+        help="NRST GPIO line offset (default: 106; use -1 for external manual reset)",
+    )
+    grp.add_argument(
+        "--nrst-open-drain",
+        action="store_true",
+        default=None,
+        help="Use open-drain NRST (do NOT use on Jetson Orin Nano TXB0108 header)",
+    )
+    grp.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use in-process software mock BNO085 instead of physical I2C hardware",
+    )
+
+
+def _apply_imu_overrides(base: ImuConfig, args: argparse.Namespace) -> ImuConfig:
+    return ImuConfig(
+        transport="mock" if args.mock else base.transport,
+        device_path=args.device_path if args.device_path is not None else base.device_path,
+        address=args.address if args.address is not None else base.address,
+        gpio_chip_path=(
+            args.gpio_chip_path if args.gpio_chip_path is not None else base.gpio_chip_path
+        ),
+        hintn_line_offset=(
+            args.hintn_line_offset
+            if args.hintn_line_offset is not None
+            else base.hintn_line_offset
+        ),
+        nrst_line_offset=(
+            args.nrst_line_offset if args.nrst_line_offset is not None else base.nrst_line_offset
+        ),
+        reset_open_drain=(
+            True if args.nrst_open_drain else base.reset_open_drain
+        ),
+        advert_timeout_ms=base.advert_timeout_ms,
+        mode=getattr(args, "mode", None) or base.mode,
+        calibration_hz=base.calibration_hz,
+        stream_hz=base.stream_hz,
+        service_timeout_ms=base.service_timeout_ms,
+        sensor_axes_in_body=base.sensor_axes_in_body,
+        mounting_quat_wxyz=base.mounting_quat_wxyz,
+    )
+
+
+def _cmd_imu_probe(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    with create_imu(imu_cfg, mock=args.mock) as imu:
+        probe_imu(imu, config=imu_cfg)
+    return 0
+
+
+def _cmd_imu_calibrate(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    output_path = (
+        Path(args.output)
+        if args.output is not None
+        else Path(cfg.calibration_dir) / "imu_calibration.json"
+    )
+    mock_kwargs = {"initial_accuracy": AccuracyLevel.UNRELIABLE, "ramp_cycles": 6} if args.mock else {}
+    with create_imu(imu_cfg, mock=args.mock, **mock_kwargs) as imu:
+        report = run_imu_calibration(
+            imu,
+            imu_cfg,
+            mode=args.mode or imu_cfg.mode,
+            hz=args.hz,
+            min_accuracy=AccuracyLevel.parse(args.min_accuracy),
+            min_mag_accuracy=AccuracyLevel.parse(args.min_mag_accuracy),
+            hold_ready_s=args.hold_ready_s,
+            max_duration_s=args.max_duration_s,
+            auto_finish=args.auto_finish,
+            auto_save=args.yes,
+            lock_mag_after_save=args.lock_mag_after_save,
+            output_path=None if args.no_report else output_path,
+        )
+    return 0 if report.reached_target else 1
+
+
+def _cmd_imu_verify(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    with create_imu(imu_cfg, mock=args.mock) as imu:
+        result = verify_imu_calibration(
+            imu,
+            imu_cfg,
+            mode=args.mode or imu_cfg.mode,
+            hz=args.hz,
+            duration_s=args.duration,
+            min_accuracy=AccuracyLevel.parse(args.min_accuracy),
+            max_accel_norm_err_mps2=args.max_accel_err,
+            max_gyro_norm_rads=args.max_gyro_rate,
+            max_bus_errors=args.max_bus_errors,
+            expect_upright=not args.no_upright_check,
+            max_upright_tilt_deg=args.max_tilt_deg,
+        )
+    return 0 if result.passed else 1
+
+
+def _cmd_imu_tare(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    axes_str = args.axes.lower()
+    with create_imu(imu_cfg, mock=args.mock) as imu:
+        apply_imu_tare(
+            imu,
+            x="x" in axes_str,
+            y="y" in axes_str,
+            z="z" in axes_str,
+            basis=args.basis,
+            persist=args.persist,
+            clear=args.clear,
+        )
+    return 0
+
+
+def _cmd_imu_mounting(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    target_q = None
+    raw_frs_q = None
+    new_axes: tuple[str, str, str] | None = None
+    axes_explicit = False
+
+    if args.apply_config:
+        target_q = imu_cfg.mounting_quat_wxyz
+        new_axes = imu_cfg.sensor_axes_in_body
+        axes_explicit = True
+    elif args.axes is not None:
+        new_axes = (args.axes[0], args.axes[1], args.axes[2])
+        target_q = sensor_axes_to_body_quat(*new_axes)
+        axes_explicit = True
+    elif args.preset is not None:
+        target_q = resolve_mounting_preset(args.preset)
+        if args.preset == "argo":
+            new_axes = ARGO_IMU_AXES
+            axes_explicit = True
+        elif args.preset == "identity":
+            new_axes = ("forward", "left", "up")
+            axes_explicit = True
+    elif args.rpy is not None:
+        target_q = euler_deg_to_quat(args.rpy[0], args.rpy[1], args.rpy[2])
+    elif args.quat is not None:
+        target_q = (args.quat[0], args.quat[1], args.quat[2], args.quat[3])
+    elif args.raw_frs_quat is not None:
+        raw_frs_q = (
+            args.raw_frs_quat[0],
+            args.raw_frs_quat[1],
+            args.raw_frs_quat[2],
+            args.raw_frs_quat[3],
+        )
+
+    with create_imu(imu_cfg, mock=args.mock) as imu:
+        result_q = configure_imu_mounting(imu, target_q, raw_frs_quat=raw_frs_q)
+
+    wrote_orientation = target_q is not None or raw_frs_q is not None
+    if wrote_orientation and result_q is not None and args.save_config:
+        cfg.imu.mounting_quat_wxyz = result_q
+        cfg.imu.sensor_axes_in_body = new_axes if axes_explicit else None
+        target_path = Path(args.config) if args.config else default_config_path()
+        saved = cfg.save(target_path)
+        print(f"Updated mounting_quat_wxyz in {saved}")
+    return 0
+
+
+def _cmd_imu_reset_dcd(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    with create_imu(imu_cfg, mock=args.mock) as imu:
+        cleared = reset_imu_dcd(imu, force=args.yes)
+    return 0 if cleared else 1
+
+
+def _cmd_imu_diagnose(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    imu_cfg = _apply_imu_overrides(cfg.imu, args)
+    with create_imu(imu_cfg, mock=args.mock) as imu:
+        diagnose_imu(imu)
+    return 0
+
+
+def _cmd_config_show(cfg: RobotConfig, _args: argparse.Namespace) -> int:
+    print(json.dumps(cfg.to_dict(), indent=2))
+    return 0
+
+
+def _cmd_servo_scan(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = cfg.servos
+    if args.device:
+        servo_cfg.device = args.device
+    with HiwonderServoBus(servo_cfg, simulate=args.simulate) as bus:
+        found = bus.scan_ids(first=args.first, last=args.last)
+    expected = set(servo_cfg.servo_ids)
+    missing = sorted(expected - set(found))
+    extra = sorted(set(found) - expected)
+    print(f"Found servo IDs:    {found}")
+    print(f"Expected Argo IDs:  {servo_cfg.servo_ids}")
+    if missing:
+        print(f"Missing IDs:        {missing}")
+    if extra:
+        print(f"Unexpected IDs:     {extra}")
+    return 0 if not missing else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="argo-setup",
+        description="Physical setup, calibration, and diagnostics for the Argo humanoid.",
+    )
+    parser.add_argument(
+        "--config",
+        help="Path to robot configuration JSON (default: configs/robot.json)",
+    )
+    top = parser.add_subparsers(dest="group", required=True)
+
+    # ---- imu group ----
+    imu_parser = top.add_parser("imu", help="BNO085 IMU probe, calibration, verification, tare, mounting")
+    imu_sub = imu_parser.add_subparsers(dest="imu_cmd", required=True)
+
+    p_probe = imu_sub.add_parser("probe", help="Read product IDs, oscillator, FRS orientation, and bus health")
+    _add_imu_hw_args(p_probe)
+    p_probe.set_defaults(handler=_cmd_imu_probe)
+
+    p_cal = imu_sub.add_parser("calibrate", help="Run CEVA Doc 1000-4044 dynamic calibration and save DCD")
+    _add_imu_hw_args(p_cal)
+    p_cal.add_argument("--mode", choices=("6dof", "9dof"), help="6dof (accel+gyro, recommended) or 9dof (+mag)")
+    p_cal.add_argument("--hz", type=float, help="Calibration stream rate in Hz (default from config: 20)")
+    p_cal.add_argument("--min-accuracy", default="HIGH", help="Target accel/gyro accuracy (UNRELIABLE/LOW/MEDIUM/HIGH)")
+    p_cal.add_argument("--min-mag-accuracy", default="MEDIUM", help="Target mag accuracy for 9dof")
+    p_cal.add_argument("--hold-ready-s", type=float, default=2.0, help="Seconds target accuracy must stay stable")
+    p_cal.add_argument("--max-duration-s", type=float, default=None, help="Optional timeout in seconds")
+    p_cal.add_argument("--auto-finish", action="store_true", help="Exit stream automatically once target held")
+    p_cal.add_argument("--yes", action="store_true", help="Save DCD automatically when target accuracy is reached")
+    p_cal.add_argument(
+        "--lock-mag-after-save",
+        action="store_true",
+        help="Disable ongoing mag dynamic calibration after saving DCD to prevent yaw jumps near metal",
+    )
+    p_cal.add_argument("--output", help="Calibration JSON report path (default: configs/calibration/imu_calibration.json)")
+    p_cal.add_argument("--no-report", action="store_true", help="Do not write a JSON calibration report")
+    p_cal.set_defaults(handler=_cmd_imu_calibrate)
+
+    p_ver = imu_sub.add_parser("verify", help="Verify DCD persistence, gravity norm, gyro bias, and I2C health")
+    _add_imu_hw_args(p_ver)
+    p_ver.add_argument("--mode", choices=("6dof", "9dof"), help="6dof or 9dof")
+    p_ver.add_argument("--hz", type=float, help="Stream rate in Hz (default from config: 20)")
+    p_ver.add_argument("--duration", type=float, default=5.0, help="Verification window in seconds")
+    p_ver.add_argument("--min-accuracy", default="MEDIUM", help="Minimum starting/ending accuracy (default: MEDIUM)")
+    p_ver.add_argument("--max-accel-err", type=float, default=0.5, help="Max |accel|-g error in m/s^2")
+    p_ver.add_argument("--max-gyro-rate", type=float, default=0.08, help="Max stationary |gyro| in rad/s")
+    p_ver.add_argument("--max-bus-errors", type=int, default=0, help="Maximum allowed bus errors/resets")
+    p_ver.add_argument("--no-upright-check", action="store_true", help="Skip upright Z-up tilt check")
+    p_ver.add_argument("--max-tilt-deg", type=float, default=15.0, help="Max upright tilt angle in degrees")
+    p_ver.set_defaults(handler=_cmd_imu_verify)
+
+    p_tare = imu_sub.add_parser("tare", help="Zero the BNO085 reference pose (tare) or clear it")
+    _add_imu_hw_args(p_tare)
+    p_tare.add_argument("--axes", default="xyz", choices=("x", "y", "z", "xy", "xz", "yz", "xyz"), help="Axes to tare")
+    p_tare.add_argument(
+        "--basis",
+        default="game_rotation_vector",
+        choices=("game_rotation_vector", "rotation_vector", "geomagnetic_rotation_vector"),
+        help="Tare reference basis (default: game_rotation_vector for 6-DOF)",
+    )
+    p_tare.add_argument("--persist", action="store_true", help="Save tare to BNO085 flash")
+    p_tare.add_argument("--clear", action="store_true", help="Clear active/persisted tare instead")
+    p_tare.set_defaults(handler=_cmd_imu_tare)
+
+    p_mnt = imu_sub.add_parser("mounting", help="Read or write persistent mounting rotation (FRS 0x2D3E)")
+    _add_imu_hw_args(p_mnt)
+    mnt_grp = p_mnt.add_mutually_exclusive_group()
+    mnt_grp.add_argument("--show", action="store_true", help="Read current FRS 0x2D3E mounting orientation")
+    mnt_grp.add_argument(
+        "--apply-config",
+        action="store_true",
+        help="Flash the mounting orientation configured in robot.json (default: Argo +X left, +Y up, +Z forward)",
+    )
+    mnt_grp.add_argument(
+        "--axes",
+        nargs=3,
+        metavar=("X_DIR", "Y_DIR", "Z_DIR"),
+        help="Where sensor +X, +Y, +Z point in robot FLU frame (Argo: left up forward)",
+    )
+    mnt_grp.add_argument(
+        "--preset",
+        choices=sorted(MOUNTING_PRESETS),
+        help="Named mounting preset (e.g. argo, identity, z90, z180, x180)",
+    )
+    mnt_grp.add_argument("--rpy", nargs=3, type=float, metavar=("ROLL", "PITCH", "YAW"), help="Body<-sensor intrinsic ZYX degrees")
+    mnt_grp.add_argument("--quat", nargs=4, type=float, metavar=("W", "X", "Y", "Z"), help="Body<-sensor Hamilton quaternion (w,x,y,z)")
+    mnt_grp.add_argument(
+        "--raw-frs-quat",
+        nargs=4,
+        type=float,
+        metavar=("QW", "QX", "QY", "QZ"),
+        help="Raw CEVA FRS 0x2D3E quaternion written verbatim without internal axis remap",
+    )
+    p_mnt.add_argument("--save-config", action="store_true", help="Also persist mounting_quat_wxyz to robot.json")
+    p_mnt.set_defaults(handler=_cmd_imu_mounting)
+
+    p_rst = imu_sub.add_parser("reset-dcd", help="Clear DCD flash and reset BNO085 to start calibration fresh")
+    _add_imu_hw_args(p_rst)
+    p_rst.add_argument("--yes", action="store_true", help="Skip confirmation prompt")
+    p_rst.set_defaults(handler=_cmd_imu_reset_dcd)
+
+    p_diag = imu_sub.add_parser(
+        "diagnose",
+        help="Read SH-2 hub error queue, per-sensor feature intervals, counts, and sample delivery",
+    )
+    _add_imu_hw_args(p_diag)
+    p_diag.set_defaults(handler=_cmd_imu_diagnose)
+
+    # ---- config group ----
+    cfg_parser = top.add_parser("config", help="Inspect robot physical configuration")
+    cfg_sub = cfg_parser.add_subparsers(dest="cfg_cmd", required=True)
+    p_cfg_show = cfg_sub.add_parser("show", help="Print effective robot configuration as JSON")
+    p_cfg_show.set_defaults(handler=_cmd_config_show)
+
+    # ---- servo group (foundation for phase 2) ----
+    srv_parser = top.add_parser("servo", help="Hiwonder classic bus servo diagnostics (phase 2 foundation)")
+    srv_sub = srv_parser.add_subparsers(dest="srv_cmd", required=True)
+    p_scan = srv_sub.add_parser("scan", help="Scan Hiwonder bus and compare against Argo's 10 servo IDs")
+    p_scan.add_argument("--device", help="Serial device path (default from config: /dev/ttyACM0)")
+    p_scan.add_argument("--first", type=int, default=1, help="Lowest servo ID to scan")
+    p_scan.add_argument("--last", type=int, default=30, help="Highest servo ID to scan")
+    p_scan.add_argument("--simulate", action="store_true", help="Use hiwonder_bus in-process simulator")
+    p_scan.set_defaults(handler=_cmd_servo_scan)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_robot_config(args.config)
+    try:
+        return int(args.handler(cfg, args))
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

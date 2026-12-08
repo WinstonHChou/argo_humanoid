@@ -1,0 +1,46 @@
+{
+  "timestamp_utc": "2026-12-08T01:03:12.005753+00:00",
+  "mode": "6dof",
+  "backend": "bno08x_sdk 1.0.0",
+  "transport": "i2c:/dev/i2c-7@0x4a (chip=/dev/gpiochip0, hintn=105, nrst=106)",
+  "product_summary": "0x0098a6b4 fw 3.2.13 build 6 (reset cause 4)",
+  "oscillator_type": "external_crystal",
+  "calibration_hz": 20.0,
+  "target_accuracy": "HIGH",
+  "target_mag_accuracy": "MEDIUM",
+  "achieved_accel_accuracy": "HIGH",
+  "achieved_gyro_accuracy": "HIGH",
+  "achieved_mag_accuracy": null,
+  "achieved_orientation_accuracy": "HIGH",
+  "reached_target": true,
+  "dcd_saved_to_flash": true,
+  "mag_locked_after_save": false,
+  "mounting_quat_wxyz": [
+    0.5,
+    -0.5,
+    -0.5,
+    0.5
+  ],
+  "final_euler_deg": [
+    91.61206827422419,
+    -80.82095847287252,
+    -88.07889375054718
+  ],
+  "final_projected_gravity": [
+    -0.9871946826659261,
+    -0.15945695194278314,
+    0.004487648965559199
+  ],
+  "bus_health": {
+    "sensor_events": 4097,
+    "read_errors": 0,
+    "write_errors": 0,
+    "malformed_headers": 0,
+    "payload_too_large": 0,
+    "service_cycles": 24108,
+    "hub_resets": 3
+  },
+  "notes": [
+    "Hub reset 3 time(s) during calibration."
+  ]
+}

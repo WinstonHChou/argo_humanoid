@@ -1,0 +1,59 @@
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "argo-humanoid"
+version = "0.1.0"
+description = "Physical robot setup, calibration, and hardware interface for the Argo humanoid (BNO085 IMU + Hiwonder classic bus servos + argo_humanoid_rl)"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Winston Chou" }]
+dependencies = []
+
+[project.optional-dependencies]
+# Native pybind11 drivers resolved as editable submodules via [tool.uv.sources]:
+#   uv sync --extra imu        # Phase 1: BNO085 IMU only
+#   uv sync --extra servos     # Phase 2: Hiwonder bus servos only
+#   uv sync --extra hardware   # Both IMU and servos
+imu = [
+    "bno08x-sdk",
+]
+servos = [
+    "hiwonder-servo-classic",
+]
+hardware = [
+    "bno08x-sdk",
+    "hiwonder-servo-classic",
+]
+rl = [
+    "numpy>=2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.11",
+]
+
+[project.scripts]
+argo-setup = "argo_humanoid.cli:main"
+
+[tool.uv.build-backend]
+module-name = "argo_humanoid"
+
+[tool.uv.sources]
+bno08x-sdk = { path = "externals/bno08x-linux-sdk", editable = true }
+hiwonder-servo-classic = { path = "externals/hiwonder-servo-classic-sdk", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["E501"]

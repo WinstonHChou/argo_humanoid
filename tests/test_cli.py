@@ -1,0 +1,100 @@
+"""End-to-end CLI tests using the software MockImu backend."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from argo_humanoid.cli import main
+
+
+class TestCli(unittest.TestCase):
+    def test_config_show(self) -> None:
+        self.assertEqual(main(["config", "show"]), 0)
+
+    def test_imu_probe_mock(self) -> None:
+        self.assertEqual(main(["imu", "probe", "--mock"]), 0)
+
+    def test_imu_calibrate_and_verify_mock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "imu_cal.json"
+            rc = main(
+                [
+                    "imu",
+                    "calibrate",
+                    "--mock",
+                    "--mode",
+                    "6dof",
+                    "--hold-ready-s",
+                    "0.0",
+                    "--auto-finish",
+                    "--yes",
+                    "--output",
+                    str(out_file),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_file.exists())
+            data = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertTrue(data["dcd_saved_to_flash"])
+
+        rc_verify = main(
+            ["imu", "verify", "--mock", "--mode", "6dof", "--duration", "0.05"]
+        )
+        self.assertEqual(rc_verify, 0)
+
+    def test_imu_mounting_save_config_mock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_copy = Path(td) / "robot.json"
+            from argo_humanoid.config import RobotConfig
+
+            RobotConfig().save(cfg_copy)
+            rc = main(
+                [
+                    "--config",
+                    str(cfg_copy),
+                    "imu",
+                    "mounting",
+                    "--mock",
+                    "--preset",
+                    "z90",
+                    "--save-config",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            updated = RobotConfig.load(cfg_copy)
+            self.assertAlmostEqual(updated.imu.mounting_quat_wxyz[0], 0.70710678, places=4)
+            self.assertAlmostEqual(updated.imu.mounting_quat_wxyz[3], 0.70710678, places=4)
+
+            rc_axes = main(
+                [
+                    "--config",
+                    str(cfg_copy),
+                    "imu",
+                    "mounting",
+                    "--mock",
+                    "--axes",
+                    "left",
+                    "up",
+                    "forward",
+                    "--save-config",
+                ]
+            )
+            self.assertEqual(rc_axes, 0)
+            updated2 = RobotConfig.load(cfg_copy)
+            self.assertEqual(updated2.imu.sensor_axes_in_body, ("left", "up", "forward"))
+            self.assertEqual(updated2.imu.mounting_quat_wxyz, (0.5, 0.5, 0.5, 0.5))
+            self.assertEqual(updated2.imu.frs_orientation_wxyz, (0.5, -0.5, -0.5, 0.5))
+
+            rc_apply = main(["--config", str(cfg_copy), "imu", "mounting", "--mock", "--apply-config"])
+            self.assertEqual(rc_apply, 0)
+
+    def test_imu_tare_and_reset_dcd_mock(self) -> None:
+        self.assertEqual(main(["imu", "tare", "--mock", "--axes", "xyz", "--persist"]), 0)
+        self.assertEqual(main(["imu", "reset-dcd", "--mock", "--yes"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

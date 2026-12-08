@@ -1,0 +1,142 @@
+{
+  "name": "argo_humanoid",
+  "usd_asset": "assets/usd/robot.usda",
+  "rl_task": "ArgoHumanoidRl-Locomotion-Argo",
+  "imu": {
+    "transport": "i2c",
+    "device_path": "/dev/i2c-7",
+    "address": 74,
+    "gpio_chip_path": "/dev/gpiochip0",
+    "hintn_line_offset": 105,
+    "nrst_line_offset": 106,
+    "reset_open_drain": false,
+    "advert_timeout_ms": 5000,
+    "mode": "6dof",
+    "calibration_hz": 20.0,
+    "stream_hz": 20.0,
+    "service_timeout_ms": 5,
+    "mounting_position_m": [0.01682, 0.0, 0.0],
+    "sensor_axes_in_body": ["left", "up", "forward"],
+    "mounting_quat_wxyz": [0.5, 0.5, 0.5, 0.5]
+  },
+  "servos": {
+    "device": "/dev/ttyACM0",
+    "baudrate": 115200,
+    "read_timeout_ms": 50,
+    "write_timeout_ms": 100,
+    "low_latency": true,
+    "joints": [
+      {
+        "name": "left_ankle_low",
+        "urdf_joint": "left_ankle_pitch",
+        "servo_id": 11,
+        "home_deg": 120.0,
+        "crouch_deg": 130.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "left_ankle_high",
+        "urdf_joint": "left_ankle_roll",
+        "servo_id": 12,
+        "home_deg": 120.0,
+        "crouch_deg": 100.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "left_knee_pitch",
+        "urdf_joint": "left_knee_pitch",
+        "servo_id": 13,
+        "home_deg": 120.0,
+        "crouch_deg": 90.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "left_hip_roll",
+        "urdf_joint": "left_hip_roll",
+        "servo_id": 14,
+        "home_deg": 120.0,
+        "crouch_deg": 120.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "left_hip_pitch",
+        "urdf_joint": "left_hip_pitch",
+        "servo_id": 15,
+        "home_deg": 120.0,
+        "crouch_deg": 180.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "right_ankle_low",
+        "urdf_joint": "right_ankle_pitch",
+        "servo_id": 21,
+        "home_deg": 120.0,
+        "crouch_deg": 130.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "right_ankle_high",
+        "urdf_joint": "right_ankle_roll",
+        "servo_id": 22,
+        "home_deg": 120.0,
+        "crouch_deg": 100.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "right_knee_pitch",
+        "urdf_joint": "right_knee_pitch",
+        "servo_id": 23,
+        "home_deg": 120.0,
+        "crouch_deg": 90.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "right_hip_roll",
+        "urdf_joint": "right_hip_roll",
+        "servo_id": 24,
+        "home_deg": 120.0,
+        "crouch_deg": 120.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      },
+      {
+        "name": "right_hip_pitch",
+        "urdf_joint": "right_hip_pitch",
+        "servo_id": 25,
+        "home_deg": 120.0,
+        "crouch_deg": 60.0,
+        "sign": 1,
+        "offset_deg": 0.0,
+        "min_deg": 0.0,
+        "max_deg": 240.0
+      }
+    ]
+  },
+  "calibration_dir": "configs/calibration"
+}
