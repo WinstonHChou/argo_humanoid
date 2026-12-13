@@ -45217,7 +45217,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "left_hip" (
+    def Xform "right_hip" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/hip_left_asm.usdc@
     )
@@ -45648,7 +45648,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "left_hip_pitch" (
+        def PhysicsRevoluteJoint "right_hip_pitch" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -45658,7 +45658,7 @@ def Xform "Robot" (
             float drive:angular:physics:targetPosition = 0.4
             uniform token physics:axis = "Y"
             rel physics:body0 = </Robot/torso>
-            rel physics:body1 = </Robot/left_hip>
+            rel physics:body1 = </Robot/right_hip>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, -0.056330003, 0)
@@ -45685,7 +45685,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "right_hip" (
+    def Xform "left_hip" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/hip_right_asm.usdc@
     )
@@ -46164,7 +46164,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "right_hip_pitch" (
+        def PhysicsRevoluteJoint "left_hip_pitch" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysxJointAPI", "PhysicsDriveAPI:angular"]
         )
         {
@@ -46173,7 +46173,7 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.34906584
             uniform token physics:axis = "Y"
             rel physics:body0 = </Robot/torso>
-            rel physics:body1 = </Robot/right_hip>
+            rel physics:body1 = </Robot/left_hip>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0.056330003, 0)
@@ -46200,7 +46200,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "left_thigh" (
+    def Xform "right_thigh" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/thigh_asm.usdc@
     )
@@ -47055,7 +47055,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "left_hip_roll" (
+        def PhysicsRevoluteJoint "right_hip_roll" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -47064,8 +47064,8 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.34906584
             float drive:angular:physics:targetPosition = -0.4
             uniform token physics:axis = "X"
-            rel physics:body0 = </Robot/left_hip>
-            rel physics:body1 = </Robot/left_thigh>
+            rel physics:body0 = </Robot/right_hip>
+            rel physics:body1 = </Robot/right_thigh>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, -0.02007, 0)
@@ -47092,7 +47092,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "right_thigh" (
+    def Xform "left_thigh" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/thigh_asm.usdc@
     )
@@ -47947,7 +47947,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "right_hip_roll" (
+        def PhysicsRevoluteJoint "left_hip_roll" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -47956,11 +47956,11 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.34906584
             float drive:angular:physics:targetPosition = 17.2
             uniform token physics:axis = "X"
-            rel physics:body0 = </Robot/torso>
-            rel physics:body1 = </Robot/right_thigh>
+            rel physics:body0 = </Robot/left_hip>
+            rel physics:body1 = </Robot/left_thigh>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
-            point3f physics:localPos0 = (0, 0.076400004, 0)
+            point3f physics:localPos0 = (0, 0.02007, 0)
             point3f physics:localPos1 = (0, 0, 0)
             quatf physics:localRot0 = (1, 0, 0, 0)
             quatf physics:localRot1 = (1, 0, 0, 0)
@@ -47984,7 +47984,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "left_shank" (
+    def Xform "right_shank" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/shank_asm.usdc@
     )
@@ -48723,7 +48723,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "left_knee_pitch" (
+        def PhysicsRevoluteJoint "right_knee_pitch" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -48732,8 +48732,8 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.34906584
             float drive:angular:physics:targetPosition = 1.8000001
             uniform token physics:axis = "Y"
-            rel physics:body0 = </Robot/left_thigh>
-            rel physics:body1 = </Robot/left_shank>
+            rel physics:body0 = </Robot/right_thigh>
+            rel physics:body1 = </Robot/right_shank>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0, -0.196)
@@ -48760,7 +48760,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "right_shank" (
+    def Xform "left_shank" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/shank_asm.usdc@
     )
@@ -49499,7 +49499,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "right_knee_pitch" (
+        def PhysicsRevoluteJoint "left_knee_pitch" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -49508,8 +49508,8 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.34906584
             float drive:angular:physics:targetPosition = 25
             uniform token physics:axis = "Y"
-            rel physics:body0 = </Robot/right_thigh>
-            rel physics:body1 = </Robot/right_shank>
+            rel physics:body0 = </Robot/left_thigh>
+            rel physics:body1 = </Robot/left_shank>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0, -0.196)
@@ -49536,7 +49536,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "left_ankle" (
+    def Xform "right_ankle" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/ankle_u_joint.usdc@
     )
@@ -49570,7 +49570,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "left_ankle_pitch" (
+        def PhysicsRevoluteJoint "right_ankle_pitch" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -49579,8 +49579,8 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.17453292
             float drive:angular:physics:targetPosition = 35
             uniform token physics:axis = "Y"
-            rel physics:body0 = </Robot/left_shank>
-            rel physics:body1 = </Robot/left_ankle>
+            rel physics:body0 = </Robot/right_shank>
+            rel physics:body1 = </Robot/right_ankle>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0, -0.19680001)
@@ -49593,7 +49593,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "right_ankle" (
+    def Xform "left_ankle" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/ankle_u_joint.usdc@
     )
@@ -49627,7 +49627,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "right_ankle_pitch" (
+        def PhysicsRevoluteJoint "left_ankle_pitch" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -49635,8 +49635,8 @@ def Xform "Robot" (
             float drive:angular:physics:maxForce = 3.43
             float drive:angular:physics:stiffness = 0.17453292
             uniform token physics:axis = "Y"
-            rel physics:body0 = </Robot/right_shank>
-            rel physics:body1 = </Robot/right_ankle>
+            rel physics:body0 = </Robot/left_shank>
+            rel physics:body1 = </Robot/left_ankle>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0, -0.19680001)
@@ -49649,7 +49649,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "left_feet" (
+    def Xform "right_feet" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/feet_asm.usdc@
     )
@@ -50043,7 +50043,7 @@ def Xform "Robot" (
             token visibility = "inherited"
         }
 
-        def PhysicsRevoluteJoint "left_ankle_roll" (
+        def PhysicsRevoluteJoint "right_ankle_roll" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -50052,8 +50052,8 @@ def Xform "Robot" (
             float drive:angular:physics:stiffness = 0.17453292
             float drive:angular:physics:targetPosition = 21.4
             uniform token physics:axis = "X"
-            rel physics:body0 = </Robot/left_ankle>
-            rel physics:body1 = </Robot/left_feet>
+            rel physics:body0 = </Robot/right_ankle>
+            rel physics:body1 = </Robot/right_feet>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0, 0)
@@ -50066,7 +50066,7 @@ def Xform "Robot" (
         }
     }
 
-    def Xform "right_feet" (
+    def Xform "left_feet" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         references = @./meshes/feet_asm.usdc@
     )
@@ -50454,7 +50454,7 @@ def Xform "Robot" (
             }
         }
 
-        def PhysicsRevoluteJoint "right_ankle_roll" (
+        def PhysicsRevoluteJoint "left_ankle_roll" (
             prepend apiSchemas = ["PhysxLimitAPI:angular", "PhysicsDriveAPI:angular", "PhysxJointAPI"]
         )
         {
@@ -50462,8 +50462,8 @@ def Xform "Robot" (
             float drive:angular:physics:maxForce = 3.43
             float drive:angular:physics:stiffness = 0.17453292
             uniform token physics:axis = "X"
-            rel physics:body0 = </Robot/right_ankle>
-            rel physics:body1 = </Robot/right_feet>
+            rel physics:body0 = </Robot/left_ankle>
+            rel physics:body1 = </Robot/left_feet>
             float physics:breakForce = 3.4028235e38
             float physics:breakTorque = 3.4028235e38
             point3f physics:localPos0 = (0, 0, 0)
