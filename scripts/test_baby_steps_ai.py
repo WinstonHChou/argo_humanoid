@@ -23,11 +23,11 @@ LOAD_TEST_HOLD_MS = 1500
 LIFT_TEST_HOLD_MS = 400
 
 # Optional bench-tuned raw motor offsets, ((11, 12), (21, 22)), in degrees.
-# Load-right trim should raise the right edge of each unloaded foot relative to
-# its shin; load left uses the opposite offsets. Swing trim is added only to
+# Load-left trim should raise the left edge of each unloaded foot relative to
+# its shin; load right uses the opposite offsets. Swing trim is added only to
 # the lifted foot (e.g. a small toe-up motion if it scuffs). Leave at zero to
 # hold the ankle motors at their crouch targets during the gait.
-ANKLE_LOAD_RIGHT_TRIM_DEG = ((12.0, 12.0), (12.0, 12.0))
+ANKLE_LOAD_LEFT_TRIM_DEG = ((12.0, 12.0), (12.0, 12.0))
 ANKLE_SWING_TRIM_DEG = ((0.0, 0.0), (0.0, 0.0))
 
 
@@ -43,10 +43,11 @@ class Phase:
 def leg_offsets(leg: int, load: int, hip: float, lift: float) -> tuple[float, ...]:
     # Ankle pairs are already raw motor offsets. Only the knee and hip
     # offsets use physical directions and need servo signs.
-    # load: +1 toward the right foot, -1 toward the left, 0 centered.
-    low, high = ANKLE_LOAD_RIGHT_TRIM_DEG[leg]
+    # leg: 0 = right leg (IDs 11-15, -Y), 1 = left leg (IDs 21-25, +Y).
+    # load: +1 toward the left foot (IDs 21-25), -1 toward the right (IDs 11-15), 0 centered.
+    low, high = ANKLE_LOAD_LEFT_TRIM_DEG[leg]
     swing_low, swing_high = ANKLE_SWING_TRIM_DEG[leg] if lift else (0.0, 0.0)
-    # Positive knee = flex, hip roll = leg toward robot's right, hip pitch = thigh forward.
+    # Positive knee = flex, hip roll = leg toward robot's left (+Y), hip pitch = thigh forward.
     # Extra swing hip flex offsets some backward foot travel from knee flexion.
     return (
         load * low + swing_low,
@@ -70,7 +71,7 @@ def build_plan(
     if crouch_only:
         return phases
 
-    hip_targets = [0.0, 0.0]  # sagittal sweep, left then right
+    hip_targets = [0.0, 0.0]  # sagittal sweep, right (11-15) then left (21-25)
 
     def add(name, time_ms, *, load=0, swing=None, lift=0.0, check_tracking=False, hold_ms=0):
         offsets = tuple(
@@ -81,7 +82,7 @@ def build_plan(
         phases.append(Phase(name, time_ms, offsets, check_tracking, hold_ms))
 
     if shift_only or load_test is not None:
-        for stance_name, load in (("right", 1), ("left", -1)):
+        for stance_name, load in (("left", 1), ("right", -1)):
             if load_test is not None and stance_name != load_test:
                 continue
             hold_ms = LOAD_TEST_HOLD_MS if load_test is not None else 0
@@ -90,7 +91,7 @@ def build_plan(
         return phases
 
     if lift_test is not None:
-        swing, stance_name, load = (0, "right", 1) if lift_test == "left" else (1, "left", -1)
+        swing, stance_name, load = (0, "left", 1) if lift_test == "right" else (1, "right", -1)
         add(f"Load {stance_name}", 650, load=load, check_tracking=True)
         add(f"Lift {lift_test}", 450, load=load, swing=swing, lift=SWING_KNEE_DEG, check_tracking=True)
         add(f"Plant {lift_test}", 500, load=load)
@@ -100,7 +101,7 @@ def build_plan(
     for step in range(steps + 1):
         swing = step % 2
         stance = 1 - swing
-        swing_name, stance_name = ("left", "right") if swing == 0 else ("right", "left")
+        swing_name, stance_name = ("right", "left") if swing == 0 else ("left", "right")
         # While both feet are down, move the legs relative to the pelvis in the
         # opposite direction to the desired pelvis shift over the stance foot.
         load = 1 if stance == 1 else -1
@@ -211,7 +212,7 @@ def main(argv=None):
         if targets is not None:
             print(f"Dry run: servo targets (deg), ID order: {', '.join(map(str, SERVO_IDS))}")
         else:
-            print("Dry run: offsets from crouch (deg), left leg then right leg.")
+            print("Dry run: offsets from crouch (deg), right leg (11-15) then left leg (21-25).")
             print("Per leg: ankle low and high (raw), knee pitch, hip roll, hip pitch (physical).")
         rows = targets if targets is not None else [phase.offsets_deg for phase in phases]
         for phase, angles in zip(phases, rows):

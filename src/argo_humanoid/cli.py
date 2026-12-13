@@ -17,7 +17,16 @@ from .calibration.imu import (
     run_imu_calibration,
     verify_imu_calibration,
 )
-from .config import ImuConfig, RobotConfig, default_config_path, load_robot_config
+from .calibration.servos import (
+    apply_servo_limits,
+    capture_servo_pose,
+    command_servo_pose,
+    jog_servo,
+    monitor_servos,
+    probe_servos,
+    verify_servos,
+)
+from .config import ImuConfig, RobotConfig, ServoBusConfig, default_config_path, load_robot_config
 from .imu import AccuracyLevel, create_imu
 from .math_utils import (
     ARGO_IMU_AXES,
@@ -26,7 +35,7 @@ from .math_utils import (
     resolve_mounting_preset,
     sensor_axes_to_body_quat,
 )
-from .servos import HiwonderServoBus
+from .servos import create_servo_bus
 
 
 def _add_imu_hw_args(parser: argparse.ArgumentParser) -> None:
@@ -82,6 +91,7 @@ def _apply_imu_overrides(base: ImuConfig, args: argparse.Namespace) -> ImuConfig
         calibration_hz=base.calibration_hz,
         stream_hz=base.stream_hz,
         service_timeout_ms=base.service_timeout_ms,
+        mounting_position_m=base.mounting_position_m,
         sensor_axes_in_body=base.sensor_axes_in_body,
         mounting_quat_wxyz=base.mounting_quat_wxyz,
     )
@@ -222,11 +232,36 @@ def _cmd_config_show(cfg: RobotConfig, _args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_servo_hw_args(parser: argparse.ArgumentParser) -> None:
+    grp = parser.add_argument_group("Servo hardware overrides (defaults from robot.json)")
+    grp.add_argument("--device", help="Serial device path (default from config: /dev/ttyACM0)")
+    grp.add_argument("--baudrate", type=int, help="Serial baud rate (default: 115200)")
+    grp.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Use hiwonder_bus C++ in-process simulator instead of serial hardware",
+    )
+    grp.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use pure-Python mock servo bus (no native hiwonder_bus required)",
+    )
+
+
+def _apply_servo_overrides(base: ServoBusConfig, args: argparse.Namespace) -> ServoBusConfig:
+    return ServoBusConfig(
+        device=args.device if args.device is not None else base.device,
+        baudrate=args.baudrate if args.baudrate is not None else base.baudrate,
+        read_timeout_ms=base.read_timeout_ms,
+        write_timeout_ms=base.write_timeout_ms,
+        low_latency=base.low_latency,
+        joints=list(base.joints),
+    )
+
+
 def _cmd_servo_scan(cfg: RobotConfig, args: argparse.Namespace) -> int:
-    servo_cfg = cfg.servos
-    if args.device:
-        servo_cfg.device = args.device
-    with HiwonderServoBus(servo_cfg, simulate=args.simulate) as bus:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
         found = bus.scan_ids(first=args.first, last=args.last)
     expected = set(servo_cfg.servo_ids)
     missing = sorted(expected - set(found))
@@ -238,6 +273,126 @@ def _cmd_servo_scan(cfg: RobotConfig, args: argparse.Namespace) -> int:
     if extra:
         print(f"Unexpected IDs:     {extra}")
     return 0 if not missing else 1
+
+
+def _cmd_servo_probe(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        report = probe_servos(bus)
+    if args.output:
+        saved = report.save(args.output)
+        print(f"Probe report written to {saved}")
+    return 0 if report.all_online else 1
+
+
+def _cmd_servo_verify(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        result = verify_servos(
+            bus,
+            min_vin_mv=args.min_vin_mv,
+            max_vin_mv=args.max_vin_mv,
+            max_temp_c=args.max_temp_c,
+            max_bus_errors=args.max_bus_errors,
+            benchmark_samples=args.benchmark_samples,
+        )
+    return 0 if result.passed else 1
+
+
+def _cmd_servo_monitor(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        monitor_servos(
+            bus,
+            duration_s=args.duration,
+            hz=args.hz,
+            show_delta=args.delta,
+        )
+    return 0
+
+
+def _cmd_servo_torque(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    enable = bool(args.on)
+    target_ids = args.ids if args.ids else None
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        bus.set_torque(enable, target_ids)
+    scope = f"IDs {target_ids}" if target_ids is not None else "all 10 Argo servos"
+    state = "ENABLED" if enable else "DISABLED"
+    print(f"Torque {state} for {scope} (verified).")
+    return 0
+
+
+def _cmd_servo_stop(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        bus.broadcast_stop()
+    print("Broadcast MOVE_STOP (0xFE) sent to servo bus.")
+    return 0
+
+
+def _cmd_servo_pose(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    pose_name = "home" if args.home else "crouch"
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        command_servo_pose(
+            bus,
+            pose=pose_name,
+            time_ms=args.time_ms,
+            execute=args.execute,
+            enable_torque=args.enable_torque,
+        )
+    return 0
+
+
+def _cmd_servo_jog(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        jog_servo(
+            bus,
+            args.id,
+            target_deg=args.target,
+            delta_deg=args.delta,
+            time_ms=args.time_ms,
+            execute=args.execute,
+            enable_torque=args.enable_torque,
+        )
+    return 0
+
+
+def _cmd_servo_capture(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        captured = capture_servo_pose(bus, target=args.target)
+    if args.save_config:
+        for j in cfg.servos.joints:
+            if args.target == "home":
+                j.home_deg = captured[j.servo_id]
+            else:
+                j.crouch_deg = captured[j.servo_id]
+        target_path = Path(args.config) if args.config else default_config_path()
+        saved = cfg.save(target_path)
+        print(f"Saved captured {args.target} pose to {saved}")
+    return 0
+
+
+def _cmd_servo_limits(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    vin_limits = None
+    if args.vin_min is not None or args.vin_max is not None:
+        if args.vin_min is None or args.vin_max is None:
+            raise ValueError("Specify both --vin-min and --vin-max together.")
+        vin_limits = (args.vin_min, args.vin_max)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        apply_servo_limits(
+            bus,
+            apply_angle_limits=args.apply_angle_limits,
+            vin_limits_mv=vin_limits,
+            max_temp_c=args.temp_max,
+            servo_ids=args.ids,
+            execute=args.execute,
+        )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -354,15 +509,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_show = cfg_sub.add_parser("show", help="Print effective robot configuration as JSON")
     p_cfg_show.set_defaults(handler=_cmd_config_show)
 
-    # ---- servo group (foundation for phase 2) ----
-    srv_parser = top.add_parser("servo", help="Hiwonder classic bus servo diagnostics (phase 2 foundation)")
+    # ---- servo group ----
+    srv_parser = top.add_parser(
+        "servo", help="Hiwonder classic bus servo diagnostics, verification, poses, and limits"
+    )
     srv_sub = srv_parser.add_subparsers(dest="srv_cmd", required=True)
+
     p_scan = srv_sub.add_parser("scan", help="Scan Hiwonder bus and compare against Argo's 10 servo IDs")
-    p_scan.add_argument("--device", help="Serial device path (default from config: /dev/ttyACM0)")
+    _add_servo_hw_args(p_scan)
     p_scan.add_argument("--first", type=int, default=1, help="Lowest servo ID to scan")
     p_scan.add_argument("--last", type=int, default=30, help="Highest servo ID to scan")
-    p_scan.add_argument("--simulate", action="store_true", help="Use hiwonder_bus in-process simulator")
     p_scan.set_defaults(handler=_cmd_servo_scan)
+
+    p_sprobe = srv_sub.add_parser(
+        "probe", help="Read-only inspection of all 10 servos (angles, offsets, limits, Vin, temp, torque)"
+    )
+    _add_servo_hw_args(p_sprobe)
+    p_sprobe.add_argument("--output", help="Optional JSON path to save the probe snapshot")
+    p_sprobe.set_defaults(handler=_cmd_servo_probe)
+
+    p_sver = srv_sub.add_parser(
+        "verify", help="Read-only preflight health check and 10-servo poll latency benchmark"
+    )
+    _add_servo_hw_args(p_sver)
+    p_sver.add_argument("--min-vin-mv", type=int, default=9_500, help="Minimum allowed supply voltage in mV (default: 9500)")
+    p_sver.add_argument("--max-vin-mv", type=int, default=13_200, help="Maximum allowed supply voltage in mV (default: 13200)")
+    p_sver.add_argument("--max-temp-c", type=int, default=65, help="Maximum allowed servo temperature in C (default: 65)")
+    p_sver.add_argument("--max-bus-errors", type=int, default=0, help="Maximum allowed timeouts/checksum/IO errors")
+    p_sver.add_argument("--benchmark-samples", type=int, default=5, help="Number of batch read cycles to time (default: 5)")
+    p_sver.set_defaults(handler=_cmd_servo_verify)
+
+    p_smon = srv_sub.add_parser("monitor", help="Stream live read-only servo angles, Vin, temp, and poll latency")
+    _add_servo_hw_args(p_smon)
+    p_smon.add_argument("--hz", type=float, default=10.0, help="Display rate in Hz (default: 10)")
+    p_smon.add_argument("--duration", type=float, default=None, help="Optional duration in seconds (default: until Ctrl+C)")
+    p_smon.add_argument("--delta", action="store_true", help="Display delta from home (120 deg) instead of raw angle")
+    p_smon.set_defaults(handler=_cmd_servo_monitor)
+
+    p_strq = srv_sub.add_parser("torque", help="Enable or disable servo torque")
+    _add_servo_hw_args(p_strq)
+    trq_grp = p_strq.add_mutually_exclusive_group(required=True)
+    trq_grp.add_argument("--on", action="store_true", help="Enable torque")
+    trq_grp.add_argument("--off", action="store_true", help="Disable torque")
+    p_strq.add_argument("--ids", type=int, nargs="+", help="Optional subset of servo IDs (default: all 10)")
+    p_strq.set_defaults(handler=_cmd_servo_torque)
+
+    p_sstop = srv_sub.add_parser("stop", help="Broadcast MOVE_STOP (0xFE) to halt all servos immediately")
+    _add_servo_hw_args(p_sstop)
+    p_sstop.set_defaults(handler=_cmd_servo_stop)
+
+    p_spose = srv_sub.add_parser(
+        "pose", help="Preview or execute a synchronized move to Argo's home (120 deg) or crouch pose"
+    )
+    _add_servo_hw_args(p_spose)
+    pose_grp = p_spose.add_mutually_exclusive_group(required=True)
+    pose_grp.add_argument("--home", action="store_true", help="Target straight standing home pose (120 deg)")
+    pose_grp.add_argument("--crouch", action="store_true", help="Target crouch pose from robot.json")
+    p_spose.add_argument("--time-ms", type=int, default=1500, help="Synchronized move duration in ms (default: 1500)")
+    p_spose.add_argument("--execute", action="store_true", help="Actually send commands (dry-run by default)")
+    p_spose.add_argument("--enable-torque", action="store_true", help="Enable torque before moving if any servo is limp")
+    p_spose.set_defaults(handler=_cmd_servo_pose)
+
+    p_sjog = srv_sub.add_parser(
+        "jog", help="Preview or execute a single-servo move to verify sign/direction or clearance"
+    )
+    _add_servo_hw_args(p_sjog)
+    p_sjog.add_argument("--id", type=int, required=True, help="Target servo ID (e.g. 11..15 or 21..25)")
+    jog_grp = p_sjog.add_mutually_exclusive_group(required=True)
+    jog_grp.add_argument("--target", type=float, help="Absolute target angle in raw servo degrees")
+    jog_grp.add_argument("--delta", type=float, help="Signed delta in degrees relative to current angle")
+    p_sjog.add_argument("--time-ms", type=int, default=600, help="Move duration in ms (default: 600)")
+    p_sjog.add_argument("--execute", action="store_true", help="Actually send move command (dry-run by default)")
+    p_sjog.add_argument("--enable-torque", action="store_true", help="Enable torque on this servo if currently off")
+    p_sjog.set_defaults(handler=_cmd_servo_jog)
+
+    p_scap = srv_sub.add_parser(
+        "capture", help="Capture current physical angles from all 10 servos (optionally save to robot.json)"
+    )
+    _add_servo_hw_args(p_scap)
+    p_scap.add_argument("--target", choices=("home", "crouch"), required=True, help="Pose slot to compare/update")
+    p_scap.add_argument("--save-config", action="store_true", help="Persist captured angles to robot.json")
+    p_scap.set_defaults(handler=_cmd_servo_capture)
+
+    p_slim = srv_sub.add_parser(
+        "limits", help="Preview or write hardware EEPROM protection limits (angle, Vin, temperature)"
+    )
+    _add_servo_hw_args(p_slim)
+    p_slim.add_argument("--apply-angle-limits", action="store_true", help="Write [min_deg, max_deg] from robot.json to each servo")
+    p_slim.add_argument("--vin-min", type=int, help="Hardware minimum voltage limit in mV (e.g. 9000)")
+    p_slim.add_argument("--vin-max", type=int, help="Hardware maximum voltage limit in mV (e.g. 13500)")
+    p_slim.add_argument("--temp-max", type=int, help="Hardware overheat cutoff in C (50..100, e.g. 75)")
+    p_slim.add_argument("--ids", type=int, nargs="+", help="Optional subset of servo IDs (default: all 10)")
+    p_slim.add_argument("--execute", action="store_true", help="Actually write EEPROM limits (dry-run by default)")
+    p_slim.set_defaults(handler=_cmd_servo_limits)
 
     return parser
 

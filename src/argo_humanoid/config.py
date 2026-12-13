@@ -154,24 +154,34 @@ class JointSpec:
 
 
 def default_argo_joints() -> list[JointSpec]:
-    """Return the 10-DOF Argo biped joint table matching robot.usda and baby-steps scripts."""
+    """Return the 10-DOF Argo biped joint table matching robot.usda and baby-steps scripts.
+
+    Uses Argo's anatomical FLU naming (matching ``assets/usd/robot.usda``):
+    - IDs ``11–15``: anatomical **right** leg (``-Y`` side in FLU)
+    - IDs ``21–25``: anatomical **left** leg (``+Y`` side in FLU)
+
+    Every servo's straight-standing home position sits at ``120.0 deg``.
+    Confirmed motor direction signs (from ``test_baby_steps_ai.py --signs 1 1 1 1 1 -1``
+    for IDs ``13, 14, 15, 23, 24, 25``): all joints ``+1`` except ``left_hip_pitch``
+    (ID ``25``) which is mirrored at ``-1``.
+    """
     return [
-        JointSpec("left_ankle_low", "left_ankle_pitch", 11, 120.0, 130.0),
-        JointSpec("left_ankle_high", "left_ankle_roll", 12, 120.0, 100.0),
-        JointSpec("left_knee_pitch", "left_knee_pitch", 13, 120.0, 90.0),
-        JointSpec("left_hip_roll", "left_hip_roll", 14, 120.0, 120.0),
-        JointSpec("left_hip_pitch", "left_hip_pitch", 15, 120.0, 180.0),
-        JointSpec("right_ankle_low", "right_ankle_pitch", 21, 120.0, 130.0),
-        JointSpec("right_ankle_high", "right_ankle_roll", 22, 120.0, 100.0),
-        JointSpec("right_knee_pitch", "right_knee_pitch", 23, 120.0, 90.0),
-        JointSpec("right_hip_roll", "right_hip_roll", 24, 120.0, 120.0),
-        JointSpec("right_hip_pitch", "right_hip_pitch", 25, 120.0, 60.0),
+        JointSpec("right_ankle_low", "right_ankle_pitch", 11, 120.0, 130.0, sign=1, min_deg=72.5, max_deg=157.9),
+        JointSpec("right_ankle_high", "right_ankle_roll", 12, 120.0, 100.0, sign=1, min_deg=86.9, max_deg=167.5),
+        JointSpec("right_knee_pitch", "right_knee_pitch", 13, 120.0, 90.0, sign=1, min_deg=49.9, max_deg=143.5),
+        JointSpec("right_hip_roll", "right_hip_roll", 14, 120.0, 120.0, sign=1, min_deg=75.6, max_deg=130.6),
+        JointSpec("right_hip_pitch", "right_hip_pitch", 15, 120.0, 180.0, sign=1, min_deg=84.5, max_deg=222.2),
+        JointSpec("left_ankle_low", "left_ankle_pitch", 21, 120.0, 130.0, sign=1, min_deg=75.6, max_deg=157.0),
+        JointSpec("left_ankle_high", "left_ankle_roll", 22, 120.0, 100.0, sign=1, min_deg=86.9, max_deg=167.5),
+        JointSpec("left_knee_pitch", "left_knee_pitch", 23, 120.0, 90.0, sign=1, min_deg=46.6, max_deg=139.7),
+        JointSpec("left_hip_roll", "left_hip_roll", 24, 120.0, 120.0, sign=1, min_deg=106.3, max_deg=166.8),
+        JointSpec("left_hip_pitch", "left_hip_pitch", 25, 120.0, 60.0, sign=-1, min_deg=27.4, max_deg=160.3),
     ]
 
 
 @dataclass
 class ServoBusConfig:
-    """Hiwonder Classic Serial Bus configuration (LX-16A / LX-224 / etc.)."""
+    """Hiwonder Classic Serial Bus configuration (LX-16A / LX-224 / HTD-35H / etc.)."""
 
     device: str = "/dev/ttyACM0"
     baudrate: int = 115200
@@ -183,6 +193,26 @@ class ServoBusConfig:
     @property
     def servo_ids(self) -> list[int]:
         return [j.servo_id for j in self.joints]
+
+    @property
+    def home_angles_deg(self) -> list[float]:
+        return [j.home_deg for j in self.joints]
+
+    @property
+    def crouch_angles_deg(self) -> list[float]:
+        return [j.crouch_deg for j in self.joints]
+
+    def joint_by_id(self, servo_id: int) -> JointSpec:
+        for j in self.joints:
+            if j.servo_id == servo_id:
+                return j
+        raise KeyError(f"Unknown Argo servo_id: {servo_id}")
+
+    def joint_by_name(self, name: str) -> JointSpec:
+        for j in self.joints:
+            if j.name == name:
+                return j
+        raise KeyError(f"Unknown Argo joint name: {name!r}")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ServoBusConfig:

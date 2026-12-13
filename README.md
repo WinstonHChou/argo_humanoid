@@ -4,7 +4,7 @@ Python project for physical robot bring-up, calibration, and hardware interfacin
 
 Hardware stack:
 - **IMU:** Adafruit BNO085 over **Jetson Orin Nano 40-pin I²C** (`/dev/i2c-7`, `0x4A`, `HINTN=gpiochip0:105`, `NRST=gpiochip0:106`) via [`externals/bno08x-linux-sdk`](externals/bno08x-linux-sdk) (`bno08x_sdk`).
-- **Actuators:** 10× Hiwonder Classic Serial Bus servos (IDs `11–15` left leg, `21–25` right leg on `/dev/ttyACM0`) via [`externals/hiwonder-servo-classic-sdk`](externals/hiwonder-servo-classic-sdk) (`hiwonder_bus`).
+- **Actuators:** 10× Hiwonder Classic Serial Bus servos (IDs `11–15` right leg, `21–25` left leg on `/dev/ttyACM0`) via [`externals/hiwonder-servo-classic-sdk`](externals/hiwonder-servo-classic-sdk) (`hiwonder_bus`).
 
 ---
 
@@ -151,6 +151,32 @@ uv run argo-setup imu reset-dcd
 
 ---
 
+## Phase 2: Servo Bring-up & Verification
+
+Argo uses 10 Hiwonder classic serial bus servos on `/dev/ttyACM0` (`115200` baud): IDs `11–15` (right leg) and `21–25` (left leg). All straight-standing `home_deg` targets sit at `120.0°`, with `left_hip_pitch` (ID `25`) mirrored at `sign = -1` (matching `scripts/test_baby_steps_ai.py --signs 1 1 1 1 1 -1`).
+
+```bash
+# 1. Read-only bus scan, full register probe, and health/latency verification
+uv run argo-setup servo scan
+uv run argo-setup servo probe
+uv run argo-setup servo verify
+
+# 2. Live read-only monitor (physical angles or delta from 120 deg home)
+uv run argo-setup servo monitor --delta
+
+# 3. Safe pose moves (dry-run by default; support the robot before --execute)
+uv run argo-setup servo pose --home
+uv run argo-setup servo pose --home --execute --enable-torque
+uv run argo-setup servo pose --crouch --execute
+
+# 4. Single-servo jog & emergency broadcast stop / torque control
+uv run argo-setup servo jog --id 15 --delta 5
+uv run argo-setup servo stop
+uv run argo-setup servo torque --off
+```
+
+---
+
 ## Testing Without Hardware
 
 ```bash
@@ -161,14 +187,16 @@ uv sync
 uv run pytest
 uv run ruff check src tests
 
-# Dry-run any IMU command with the software simulator
+# Dry-run any IMU or servo command with the software simulator
 uv run argo-setup imu probe --mock
 uv run argo-setup imu calibrate --mock --auto-finish --hold-ready-s 0 --yes
 uv run argo-setup imu verify --mock --duration 1
+uv run argo-setup servo probe --mock
+uv run argo-setup servo verify --mock
 ```
 
 ---
 
 ## Next Physical Setup Phases
-- **Phase 2 — Servo Bring-up & Calibration:** `argo-setup servo scan` (implemented foundation) → per-joint zero-offset, sign verification, safe angle limits, and crouch/home pose calibration saved to `configs/calibration/`.
+- **Phase 2 (continued) — Servo Limits & Differential Ankle Kinematics:** Measure safe joint travel limits, write EEPROM protection limits (`argo-setup servo limits`), and calibrate the parallel 2-DOF ankle coupling (`11/12`, `21/22` ↔ `ankle_pitch`, `ankle_roll`) against `assets/usd/robot.usda`.
 - **Phase 3 — RL Policy Runner:** Stream `PhysicalObservation` (`projected_gravity`, `base_ang_vel`, `joint_pos`, `joint_vel`) into policies exported from `externals/argo_humanoid_rl`.

@@ -95,6 +95,24 @@ class TestCli(unittest.TestCase):
         self.assertEqual(main(["imu", "tare", "--mock", "--axes", "xyz", "--persist"]), 0)
         self.assertEqual(main(["imu", "reset-dcd", "--mock", "--yes"]), 0)
 
+    def test_servo_cli_mock(self) -> None:
+        self.assertEqual(main(["servo", "scan", "--mock"]), 0)
+        self.assertEqual(main(["servo", "probe", "--mock"]), 0)
+        self.assertEqual(main(["servo", "verify", "--mock", "--benchmark-samples", "2"]), 0)
+        self.assertEqual(main(["servo", "monitor", "--mock", "--duration", "0.01", "--hz", "100"]), 0)
+        self.assertEqual(main(["servo", "torque", "--mock", "--on"]), 0)
+        self.assertEqual(main(["servo", "torque", "--mock", "--off", "--ids", "15", "25"]), 0)
+        self.assertEqual(main(["servo", "stop", "--mock"]), 0)
+        self.assertEqual(main(["servo", "pose", "--mock", "--crouch"]), 0)
+        self.assertEqual(main(["servo", "pose", "--mock", "--home", "--execute"]), 0)
+        self.assertEqual(main(["servo", "jog", "--mock", "--id", "15", "--delta", "5"]), 0)
+        self.assertEqual(main(["servo", "jog", "--mock", "--id", "15", "--delta", "5", "--execute"]), 0)
+        self.assertEqual(main(["servo", "capture", "--mock", "--target", "home"]), 0)
+        self.assertEqual(
+            main(["servo", "limits", "--mock", "--vin-min", "9000", "--vin-max", "13500", "--temp-max", "75"]),
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

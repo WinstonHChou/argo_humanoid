@@ -46,6 +46,13 @@ class TestConfig(unittest.TestCase):
             [j.servo_id for j in joints],
             [11, 12, 13, 14, 15, 21, 22, 23, 24, 25],
         )
+        self.assertTrue(all(j.name.startswith("right_") and j.urdf_joint.startswith("right_") for j in joints[:5]))
+        self.assertTrue(all(j.name.startswith("left_") and j.urdf_joint.startswith("left_") for j in joints[5:]))
+        self.assertTrue(all(j.home_deg == 120.0 for j in joints))
+        self.assertEqual(
+            [j.sign for j in joints if j.servo_id in (13, 14, 15, 23, 24, 25)],
+            [1, 1, 1, 1, 1, -1],
+        )
 
     def test_repo_robot_json_loads(self) -> None:
         path = default_config_path()
@@ -59,6 +66,10 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.imu.mounting_quat_wxyz, (0.5, 0.5, 0.5, 0.5))
         self.assertEqual(cfg.imu.frs_orientation_wxyz, (0.5, -0.5, -0.5, 0.5))
         self.assertEqual(len(cfg.servos.joints), 10)
+        self.assertEqual(cfg.servos.joint_by_id(15).name, "right_hip_pitch")
+        self.assertEqual(cfg.servos.joint_by_id(15).sign, 1)
+        self.assertEqual(cfg.servos.joint_by_id(25).name, "left_hip_pitch")
+        self.assertEqual(cfg.servos.joint_by_id(25).sign, -1)
 
     def test_roundtrip_save_and_load(self) -> None:
         cfg = RobotConfig(
@@ -77,7 +88,7 @@ class TestConfig(unittest.TestCase):
         joint = JointSpec(
             name="left_knee_pitch",
             urdf_joint="left_knee_pitch",
-            servo_id=13,
+            servo_id=23,
             home_deg=120.0,
             sign=-1,
             offset_deg=2.5,

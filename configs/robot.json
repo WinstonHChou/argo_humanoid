@@ -27,114 +27,114 @@
     "low_latency": true,
     "joints": [
       {
-        "name": "left_ankle_low",
-        "urdf_joint": "left_ankle_pitch",
+        "name": "right_ankle_low",
+        "urdf_joint": "right_ankle_pitch",
         "servo_id": 11,
         "home_deg": 120.0,
         "crouch_deg": 130.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 72.5,
+        "max_deg": 157.9
       },
       {
-        "name": "left_ankle_high",
-        "urdf_joint": "left_ankle_roll",
+        "name": "right_ankle_high",
+        "urdf_joint": "right_ankle_roll",
         "servo_id": 12,
         "home_deg": 120.0,
         "crouch_deg": 100.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 86.9,
+        "max_deg": 167.5
       },
       {
-        "name": "left_knee_pitch",
-        "urdf_joint": "left_knee_pitch",
+        "name": "right_knee_pitch",
+        "urdf_joint": "right_knee_pitch",
         "servo_id": 13,
         "home_deg": 120.0,
         "crouch_deg": 90.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 49.9,
+        "max_deg": 143.5
       },
       {
-        "name": "left_hip_roll",
-        "urdf_joint": "left_hip_roll",
+        "name": "right_hip_roll",
+        "urdf_joint": "right_hip_roll",
         "servo_id": 14,
         "home_deg": 120.0,
         "crouch_deg": 120.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 75.6,
+        "max_deg": 130.6
       },
       {
-        "name": "left_hip_pitch",
-        "urdf_joint": "left_hip_pitch",
+        "name": "right_hip_pitch",
+        "urdf_joint": "right_hip_pitch",
         "servo_id": 15,
         "home_deg": 120.0,
         "crouch_deg": 180.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 84.5,
+        "max_deg": 222.2
       },
       {
-        "name": "right_ankle_low",
-        "urdf_joint": "right_ankle_pitch",
+        "name": "left_ankle_low",
+        "urdf_joint": "left_ankle_pitch",
         "servo_id": 21,
         "home_deg": 120.0,
         "crouch_deg": 130.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 75.6,
+        "max_deg": 157.0
       },
       {
-        "name": "right_ankle_high",
-        "urdf_joint": "right_ankle_roll",
+        "name": "left_ankle_high",
+        "urdf_joint": "left_ankle_roll",
         "servo_id": 22,
         "home_deg": 120.0,
         "crouch_deg": 100.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 86.9,
+        "max_deg": 167.5
       },
       {
-        "name": "right_knee_pitch",
-        "urdf_joint": "right_knee_pitch",
+        "name": "left_knee_pitch",
+        "urdf_joint": "left_knee_pitch",
         "servo_id": 23,
         "home_deg": 120.0,
         "crouch_deg": 90.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 46.6,
+        "max_deg": 139.7
       },
       {
-        "name": "right_hip_roll",
-        "urdf_joint": "right_hip_roll",
+        "name": "left_hip_roll",
+        "urdf_joint": "left_hip_roll",
         "servo_id": 24,
         "home_deg": 120.0,
         "crouch_deg": 120.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 106.3,
+        "max_deg": 166.8
       },
       {
-        "name": "right_hip_pitch",
-        "urdf_joint": "right_hip_pitch",
+        "name": "left_hip_pitch",
+        "urdf_joint": "left_hip_pitch",
         "servo_id": 25,
         "home_deg": 120.0,
         "crouch_deg": 60.0,
-        "sign": 1,
+        "sign": -1,
         "offset_deg": 0.0,
-        "min_deg": 0.0,
-        "max_deg": 240.0
+        "min_deg": 27.4,
+        "max_deg": 160.3
       }
     ]
   },
