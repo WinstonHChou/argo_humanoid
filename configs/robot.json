@@ -15,9 +15,22 @@
     "calibration_hz": 20.0,
     "stream_hz": 20.0,
     "service_timeout_ms": 5,
-    "mounting_position_m": [0.01682, 0.0, 0.0],
-    "sensor_axes_in_body": ["left", "up", "forward"],
-    "mounting_quat_wxyz": [0.5, 0.5, 0.5, 0.5]
+    "mounting_position_m": [
+      0.01682,
+      0.0,
+      0.0
+    ],
+    "sensor_axes_in_body": [
+      "left",
+      "up",
+      "forward"
+    ],
+    "mounting_quat_wxyz": [
+      0.5,
+      0.5,
+      0.5,
+      0.5
+    ]
   },
   "servos": {
     "device": "/dev/ttyACM0",
@@ -56,8 +69,8 @@
         "crouch_deg": 90.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 49.9,
-        "max_deg": 143.5
+        "min_deg": 55.0,
+        "max_deg": 135.0
       },
       {
         "name": "right_hip_roll",
@@ -67,8 +80,8 @@
         "crouch_deg": 120.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 75.6,
-        "max_deg": 130.6
+        "min_deg": 70.0,
+        "max_deg": 135.0
       },
       {
         "name": "right_hip_pitch",
@@ -78,8 +91,8 @@
         "crouch_deg": 180.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 84.5,
-        "max_deg": 222.2
+        "min_deg": 30.0,
+        "max_deg": 210.0
       },
       {
         "name": "left_ankle_low",
@@ -111,8 +124,8 @@
         "crouch_deg": 90.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 46.6,
-        "max_deg": 139.7
+        "min_deg": 55.0,
+        "max_deg": 135.0
       },
       {
         "name": "left_hip_roll",
@@ -122,8 +135,8 @@
         "crouch_deg": 120.0,
         "sign": 1,
         "offset_deg": 0.0,
-        "min_deg": 106.3,
-        "max_deg": 166.8
+        "min_deg": 105.0,
+        "max_deg": 170.0
       },
       {
         "name": "left_hip_pitch",
@@ -133,8 +146,8 @@
         "crouch_deg": 60.0,
         "sign": -1,
         "offset_deg": 0.0,
-        "min_deg": 27.4,
-        "max_deg": 160.3
+        "min_deg": 30.0,
+        "max_deg": 210.0
       }
     ]
   },

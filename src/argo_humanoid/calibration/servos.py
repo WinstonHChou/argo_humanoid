@@ -18,7 +18,7 @@ from ..servos.types import (
     ServoBusStats,
     ServoRegisterSnapshot,
 )
-from ..usd_limits import ServoUsdLimitPlan, plan_usd_servo_limits
+from ..usd_limits import COUPLED_ANKLE_JOINTS, ServoUsdLimitPlan, plan_usd_servo_limits
 from .imu import VerificationCheck
 
 PoseName = Literal["home", "crouch"]
@@ -1495,4 +1495,437 @@ def sync_usd_servo_limits(
 
     print(f"\nWrote USD-matched EEPROM angle limits on {written} direct-drive servo(s).", file=out)
     return plans
+
+
+_LIMIT_TRACKING_WARN_DEG = 3.0
+
+
+@dataclass
+class ServoLimitTestEntry:
+    """Per-servo plan and measured readback from ``sweep_servo_limits``."""
+
+    servo_id: int
+    joint_name: str
+    coupled: bool
+    home_deg: float
+    hw_limits_deg: tuple[float, float]
+    test_min_deg: float
+    test_max_deg: float
+    measured_min_deg: float | None = None
+    measured_max_deg: float | None = None
+    min_error_deg: float | None = None
+    max_error_deg: float | None = None
+    skipped: bool = False
+    warning: str = ""
+
+
+@dataclass
+class ServoLimitTestResult:
+    """Summary returned by ``sweep_servo_limits``."""
+
+    executed: bool
+    aborted: bool
+    margin_deg: float
+    time_ms: int
+    entries: list[ServoLimitTestEntry]
+    torque_disabled_on_exit: bool = False
+
+
+def _read_single_telemetry(bus: ServoBusBackend, servo_id: int):
+    for sample in bus.read_telemetry():
+        if sample.servo_id == servo_id:
+            return sample
+    raise KeyError(f"Servo {servo_id} missing from telemetry response")
+
+
+def _move_online_servos_to_config_home(
+    bus: ServoBusBackend,
+    online_ids: Sequence[int],
+    time_ms: int,
+) -> None:
+    ids = list(online_ids)
+    if not ids:
+        return
+    bus.set_torque(True, ids)
+    if ids == bus.config.servo_ids:
+        bus.move_sync_deg(bus.config.home_angles_deg, time_ms=time_ms, start=True)
+    else:
+        for sid in ids:
+            j = bus.config.joint_by_id(sid)
+            bus.move_single_deg(sid, j.home_deg, time_ms=time_ms)
+    if time_ms > 0:
+        time.sleep(time_ms / 1000.0 + 0.15)
+
+
+def sweep_servo_limits(
+    bus: ServoBusBackend,
+    *,
+    servo_ids: Sequence[int] | None = None,
+    include_ankles: bool = False,
+    margin_deg: float = 2.0,
+    time_ms: int = 1500,
+    hold_ms: int = 500,
+    execute: bool = False,
+    auto_confirm: bool = False,
+    prompt_fn: Callable[[str], str] = input,
+    out: TextIO = sys.stdout,
+) -> ServoLimitTestResult:
+    """Step each targeted servo smoothly through ``home -> min -> home -> max -> home``.
+
+    Safety features:
+    - Dry-run by default (``execute=False``) — prints exact sweep targets before any motion.
+    - By default tests the 6 direct-drive joints (``13, 14, 15, 23, 24, 25``) and skips
+      the coupled parallel 2-DOF ankle servos (``11, 12, 21, 22``) unless
+      ``include_ankles=True`` or ankle IDs are explicitly listed in ``servo_ids``.
+    - Tests the safe intersection of live HW EEPROM limits and ``robot.json`` limits,
+      inset by ``margin_deg`` (default ``2.0°``).
+    - Holds all other online servos at their ``120.0°`` home position while testing one
+      servo at a time, reports live angle tracking error, voltage, and temperature at each
+      limit, and always turns OFF torque on all servos at exit (plus broadcasts
+      ``MOVE_STOP`` on abort or ``Ctrl+C``).
+    """
+    if margin_deg < 0.0:
+        raise ValueError(f"margin_deg must be >= 0, got {margin_deg}")
+    if time_ms < 0 or time_ms > 10_000:
+        raise ValueError(f"time_ms must be in [0, 10000], got {time_ms}")
+    if hold_ms < 0 or hold_ms > 10_000:
+        raise ValueError(f"hold_ms must be in [0, 10000], got {hold_ms}")
+
+    cfg = bus.config
+    if servo_ids is not None:
+        target_ids = list(servo_ids)
+        for sid in target_ids:
+            cfg.joint_by_id(sid)
+    elif include_ankles:
+        target_ids = list(cfg.servo_ids)
+    else:
+        target_ids = [j.servo_id for j in cfg.joints if j.name not in COUPLED_ANKLE_JOINTS]
+
+    if not target_ids:
+        raise ValueError("No target servos specified.")
+
+    snaps_by_id = {s.servo_id: s for s in bus.inspect_all()}
+    online_ids = [j.servo_id for j in cfg.joints if snaps_by_id[j.servo_id].online]
+
+    entries: list[ServoLimitTestEntry] = []
+    preflight_errors: list[str] = []
+    has_coupled_targets = False
+
+    print(
+        f"=== Argo Servo Limit Sweep ({'EXECUTE' if execute else 'DRY RUN'}) ===",
+        file=out,
+    )
+    print(
+        f"Margin: {margin_deg:.1f}° inside limits | Move time: {time_ms} ms | Hold: {hold_ms} ms",
+        file=out,
+    )
+    if servo_ids is None and not include_ankles:
+        print(
+            "Skipping coupled parallel ankle servos [11, 12, 21, 22] by default "
+            "(pass --include-ankles or --ids to include them).",
+            file=out,
+        )
+
+    print(
+        f"\n{'ID':>3s}  {'Joint':<18s} {'Home':>7s} {'HW Limits':>14s} "
+        f"{'Cfg Limits':>14s} {'TestMin':>8s} {'TestMax':>8s}  Note",
+        file=out,
+    )
+    print("-" * 92, file=out)
+
+    for sid in target_ids:
+        j = cfg.joint_by_id(sid)
+        snap = snaps_by_id[sid]
+        coupled = j.name in COUPLED_ANKLE_JOINTS
+        if coupled:
+            has_coupled_targets = True
+
+        notes: list[str] = []
+        if coupled:
+            notes.append("coupled ankle — watch linkage!")
+
+        if not snap.online:
+            preflight_errors.append(f"Servo {sid} ({j.name}) is offline")
+            hw_limits = (j.min_deg, j.max_deg)
+            hw_s = "   OFFLINE    "
+            notes.append("OFFLINE")
+        else:
+            hw_lo, hw_hi = snap.angle_limits_deg
+            if not (math.isfinite(hw_lo) and math.isfinite(hw_hi)):
+                preflight_errors.append(f"Servo {sid} ({j.name}) hardware limits unreadable")
+                hw_limits = (j.min_deg, j.max_deg)
+                hw_s = "     NaN      "
+            else:
+                hw_limits = (round(float(hw_lo), 1), round(float(hw_hi), 1))
+                hw_s = f"[{hw_limits[0]:5.1f},{hw_limits[1]:5.1f}]"
+            if snap.motor_mode:
+                preflight_errors.append(f"Servo {sid} ({j.name}) is in continuous motor mode")
+                notes.append("MOTOR MODE")
+
+        eff_lo = max(j.min_deg, hw_limits[0])
+        eff_hi = min(j.max_deg, hw_limits[1])
+        if eff_lo > eff_hi:
+            preflight_errors.append(
+                f"Servo {sid} ({j.name}) config [{j.min_deg:.1f}, {j.max_deg:.1f}]° and "
+                f"HW [{hw_limits[0]:.1f}, {hw_limits[1]:.1f}]° limits do not overlap"
+            )
+            test_min = j.home_deg
+            test_max = j.home_deg
+        else:
+            if not (eff_lo <= j.home_deg <= eff_hi):
+                preflight_errors.append(
+                    f"Servo {sid} ({j.name}) home {j.home_deg:.1f}° outside safe limits "
+                    f"[{eff_lo:.1f}, {eff_hi:.1f}]°"
+                )
+            test_min = min(j.home_deg, max(eff_lo, round(eff_lo + margin_deg, 1)))
+            test_max = max(j.home_deg, min(eff_hi, round(eff_hi - margin_deg, 1)))
+            if abs(hw_limits[0] - j.min_deg) > 0.3 or abs(hw_limits[1] - j.max_deg) > 0.3:
+                notes.append("HW != cfg (testing intersection)")
+
+        cfg_s = f"[{j.min_deg:5.1f},{j.max_deg:5.1f}]"
+        entry = ServoLimitTestEntry(
+            servo_id=sid,
+            joint_name=j.name,
+            coupled=coupled,
+            home_deg=j.home_deg,
+            hw_limits_deg=hw_limits,
+            test_min_deg=test_min,
+            test_max_deg=test_max,
+        )
+        entries.append(entry)
+        print(
+            f"{sid:3d}  {j.name:<18s} {j.home_deg:6.1f}° {hw_s:>14s} {cfg_s:>14s} "
+            f"{test_min:7.1f}° {test_max:7.1f}°  {'; '.join(notes)}",
+            file=out,
+        )
+
+    if has_coupled_targets:
+        print(
+            "\nWARNING: Coupled parallel ankle servos are included. Sweeping one ankle servo "
+            "alone while its partner holds 120° can bind the linkage — watch closely or use "
+            "a larger --margin-deg.",
+            file=out,
+        )
+
+    if not execute:
+        print(
+            "\nDry run only — support the robot and pass --execute to run the limit sweep.",
+            file=out,
+        )
+        return ServoLimitTestResult(
+            executed=False,
+            aborted=False,
+            margin_deg=margin_deg,
+            time_ms=time_ms,
+            entries=entries,
+            torque_disabled_on_exit=False,
+        )
+
+    if preflight_errors:
+        raise RuntimeError("Preflight failed:\n  - " + "\n  - ".join(preflight_errors))
+
+    torque_may_be_on = any(snaps_by_id[sid].torque_enabled for sid in online_ids)
+    torque_off_done = False
+
+    def _emergency_stop_and_release() -> None:
+        nonlocal torque_may_be_on, torque_off_done
+        with contextlib.suppress(Exception):
+            bus.broadcast_stop()
+        bus.set_torque(False, online_ids)
+        torque_may_be_on = False
+        torque_off_done = True
+        print(
+            f"Broadcast STOP sent; torque DISABLED on all {len(online_ids)} online servo(s).",
+            file=out,
+        )
+
+    def _release_all_torque(*, prompt_user: bool) -> None:
+        nonlocal torque_may_be_on, torque_off_done
+        if torque_may_be_on and prompt_user and not auto_confirm:
+            prompt_fn(
+                "\nSupport the robot — press [Enter] to turn OFF torque on all servos and exit: "
+            )
+        bus.set_torque(False, online_ids)
+        torque_may_be_on = False
+        torque_off_done = True
+        print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
+    def _move_and_measure(sid: int, target: float, label: str) -> tuple[float, float]:
+        bus.move_single_deg(sid, target, time_ms=time_ms)
+        if time_ms > 0:
+            time.sleep(time_ms / 1000.0 + 0.15)
+        sample = _read_single_telemetry(bus, sid)
+        meas = float(sample.angle_deg) if sample.valid else math.nan
+        err = meas - target if math.isfinite(meas) else math.nan
+        vin_s = f"{sample.vin_mv / 1000.0:.2f}V" if sample.vin_mv > 0 else "N/A"
+        temp_s = f"{sample.temp_c}°C" if sample.temp_c > 0 else "N/A"
+        print(
+            f"  At {label}: target={target:6.1f}°, measured={_fmt_angle(meas)}°, "
+            f"err={_fmt_delta(err)}°, Vin={vin_s}, Temp={temp_s}",
+            file=out,
+        )
+        return meas, err
+
+    aborted = False
+    try:
+        if not auto_confirm:
+            start_resp = prompt_fn(
+                f"\nSupport the robot — press [Enter] to enable torque and move all "
+                f"{len(online_ids)} online servo(s) to home (120.0°) and begin (or 'q' to abort): "
+            ).strip().lower()
+            if start_resp == "q":
+                print("Aborted before moving.", file=out)
+                _release_all_torque(prompt_user=False)
+                return ServoLimitTestResult(
+                    executed=False,
+                    aborted=True,
+                    margin_deg=margin_deg,
+                    time_ms=time_ms,
+                    entries=entries,
+                    torque_disabled_on_exit=True,
+                )
+
+        print(
+            f"\nMoving all {len(online_ids)} online servo(s) to home (120.0°) over {time_ms} ms...",
+            file=out,
+        )
+        _move_online_servos_to_config_home(bus, online_ids, time_ms)
+        torque_may_be_on = True
+        torque_off_done = False
+
+        for idx, entry in enumerate(entries):
+            sid = entry.servo_id
+            warnings: list[str] = []
+            print(
+                f"\n>>> [{idx + 1}/{len(entries)}] Servo ID {sid:2d} ({entry.joint_name}): "
+                f"home={entry.home_deg:.1f}°, min={entry.test_min_deg:.1f}°, max={entry.test_max_deg:.1f}°",
+                file=out,
+            )
+
+            # ---- MIN limit ----
+            run_min = True
+            if not auto_confirm:
+                resp = prompt_fn(
+                    f"  [Enter]=move to MIN ({entry.test_min_deg:.1f}°), "
+                    "'x'=skip MIN, 's'=skip servo, 'q'=stop & exit: "
+                ).strip().lower()
+                if resp == "q":
+                    aborted = True
+                    _emergency_stop_and_release()
+                    break
+                if resp == "s":
+                    entry.skipped = True
+                    continue
+                if resp == "x":
+                    run_min = False
+
+            if run_min:
+                meas_min, err_min = _move_and_measure(sid, entry.test_min_deg, "MIN")
+                entry.measured_min_deg = meas_min
+                entry.min_error_deg = err_min
+                if math.isfinite(err_min) and abs(err_min) > _LIMIT_TRACKING_WARN_DEG:
+                    msg = f"MIN tracking err {err_min:+.1f}° (check hard stop/clearance)"
+                    warnings.append(msg)
+                    print(f"  WARNING: {msg}", file=out)
+
+                if auto_confirm:
+                    if hold_ms > 0:
+                        time.sleep(hold_ms / 1000.0)
+                else:
+                    back_resp = prompt_fn(
+                        f"  [Enter]=return ID {sid} to HOME ({entry.home_deg:.1f}°), 'q'=stop & exit: "
+                    ).strip().lower()
+                    if back_resp == "q":
+                        aborted = True
+                        _emergency_stop_and_release()
+                        break
+
+                bus.move_single_deg(sid, entry.home_deg, time_ms=time_ms)
+                if time_ms > 0:
+                    time.sleep(time_ms / 1000.0 + 0.15)
+                print(f"  Returned ID {sid:2d} to HOME ({entry.home_deg:.1f}°).", file=out)
+
+            # ---- MAX limit ----
+            run_max = True
+            if not auto_confirm:
+                resp = prompt_fn(
+                    f"  [Enter]=move to MAX ({entry.test_max_deg:.1f}°), 's'=skip MAX, 'q'=stop & exit: "
+                ).strip().lower()
+                if resp == "q":
+                    aborted = True
+                    _emergency_stop_and_release()
+                    break
+                if resp == "s":
+                    run_max = False
+
+            if run_max:
+                meas_max, err_max = _move_and_measure(sid, entry.test_max_deg, "MAX")
+                entry.measured_max_deg = meas_max
+                entry.max_error_deg = err_max
+                if math.isfinite(err_max) and abs(err_max) > _LIMIT_TRACKING_WARN_DEG:
+                    msg = f"MAX tracking err {err_max:+.1f}° (check hard stop/clearance)"
+                    warnings.append(msg)
+                    print(f"  WARNING: {msg}", file=out)
+
+                if auto_confirm:
+                    if hold_ms > 0:
+                        time.sleep(hold_ms / 1000.0)
+                else:
+                    back_resp = prompt_fn(
+                        f"  [Enter]=return ID {sid} to HOME ({entry.home_deg:.1f}°), 'q'=stop & exit: "
+                    ).strip().lower()
+                    if back_resp == "q":
+                        aborted = True
+                        _emergency_stop_and_release()
+                        break
+
+                bus.move_single_deg(sid, entry.home_deg, time_ms=time_ms)
+                if time_ms > 0:
+                    time.sleep(time_ms / 1000.0 + 0.15)
+                print(f"  Returned ID {sid:2d} to HOME ({entry.home_deg:.1f}°).", file=out)
+
+            entry.warning = "; ".join(warnings)
+
+        # Print summary table
+        print(
+            f"\n{'ID':>3s}  {'Joint':<18s} {'MinTgt':>7s} {'MinMeas':>8s} {'MinErr':>7s} "
+            f"{'MaxTgt':>7s} {'MaxMeas':>8s} {'MaxErr':>7s}  Status",
+            file=out,
+        )
+        print("-" * 88, file=out)
+        for e in entries:
+            min_m = f"{e.measured_min_deg:7.1f}°" if e.measured_min_deg is not None and math.isfinite(e.measured_min_deg) else "    n/a "
+            min_e = f"{e.min_error_deg:+6.1f}°" if e.min_error_deg is not None and math.isfinite(e.min_error_deg) else "   n/a "
+            max_m = f"{e.measured_max_deg:7.1f}°" if e.measured_max_deg is not None and math.isfinite(e.measured_max_deg) else "    n/a "
+            max_e = f"{e.max_error_deg:+6.1f}°" if e.max_error_deg is not None and math.isfinite(e.max_error_deg) else "   n/a "
+            status = "skipped" if e.skipped else (e.warning or "ok")
+            print(
+                f"{e.servo_id:3d}  {e.joint_name:<18s} {e.test_min_deg:6.1f}° {min_m} {min_e} "
+                f"{e.test_max_deg:6.1f}° {max_m} {max_e}  {status}",
+                file=out,
+            )
+
+        if not aborted:
+            _release_all_torque(prompt_user=torque_may_be_on)
+
+        return ServoLimitTestResult(
+            executed=True,
+            aborted=aborted,
+            margin_deg=margin_deg,
+            time_ms=time_ms,
+            entries=entries,
+            torque_disabled_on_exit=True,
+        )
+    except KeyboardInterrupt:
+        print("\nInterrupted — sending emergency STOP and disabling torque.", file=out)
+        _emergency_stop_and_release()
+        raise
+    finally:
+        if not torque_off_done:
+            with contextlib.suppress(Exception):
+                bus.broadcast_stop()
+            with contextlib.suppress(Exception):
+                bus.set_torque(False, online_ids)
+                print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
 

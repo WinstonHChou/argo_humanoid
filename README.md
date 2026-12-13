@@ -183,6 +183,11 @@ uv run argo-setup servo calibrate-home --reset           # reset hardware offset
 # 6. Keep direct-drive angle limits matched with assets/usd/robot.usda around 120° home
 uv run argo-setup servo limits --from-usd                # preview USD ∩ HW safe limits (dry run)
 uv run argo-setup servo limits --from-usd --execute --save-config
+
+# 7. Sweep direct-drive servos to their min/max limits (dry-run by default; torque OFF on exit)
+uv run argo-setup servo test-limits                      # preview sweep targets (2° safety margin)
+uv run argo-setup servo test-limits --execute            # interactive step-through: home -> min -> home -> max -> home
+uv run argo-setup servo test-limits --ids 13 23 --margin-deg 0 --execute
 ```
 
 ---

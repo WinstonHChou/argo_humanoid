@@ -132,6 +132,15 @@ class TestCli(unittest.TestCase):
             main(["servo", "calibrate-home", "--mock", "--reset", "--yes", "--move-time-ms", "0"]),
             0,
         )
+        self.assertEqual(main(["servo", "test-limits", "--mock"]), 0)
+        self.assertEqual(
+            main([
+                "servo", "test-limits", "--mock", "--ids", "13", "15",
+                "--margin-deg", "2.0", "--time-ms", "0", "--hold-ms", "0",
+                "--execute", "--yes",
+            ]),
+            0,
+        )
 
 
 if __name__ == "__main__":

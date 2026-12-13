@@ -25,6 +25,7 @@ from .calibration.servos import (
     jog_servo,
     monitor_servos,
     probe_servos,
+    sweep_servo_limits,
     sync_usd_servo_limits,
     verify_servos,
 )
@@ -469,6 +470,24 @@ def _cmd_servo_calibrate_home(cfg: RobotConfig, args: argparse.Namespace) -> int
     return 0
 
 
+def _cmd_servo_test_limits(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        result = sweep_servo_limits(
+            bus,
+            servo_ids=args.ids,
+            include_ankles=args.include_ankles,
+            margin_deg=args.margin_deg,
+            time_ms=args.time_ms,
+            hold_ms=args.hold_ms,
+            execute=args.execute,
+            auto_confirm=args.yes,
+        )
+    if result.aborted or any(e.warning for e in result.entries):
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -767,6 +786,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --sync-usd-limits: persist synced angle limits to configs/robot.json",
     )
     p_shome.set_defaults(handler=_cmd_servo_calibrate_home)
+
+    p_stest = srv_sub.add_parser(
+        "test-limits",
+        help="Safely sweep each servo through home -> min -> home -> max -> home (dry-run by default)",
+    )
+    _add_servo_hw_args(p_stest)
+    p_stest.add_argument(
+        "--ids",
+        type=int,
+        nargs="+",
+        help="Optional subset of servo IDs to test (default: 6 direct-drive joints 13, 14, 15, 23, 24, 25)",
+    )
+    p_stest.add_argument(
+        "--include-ankles",
+        action="store_true",
+        help="Include coupled parallel 2-DOF ankle servos (11, 12, 21, 22) when --ids is not specified",
+    )
+    p_stest.add_argument(
+        "--margin-deg",
+        type=float,
+        default=2.0,
+        help="Safety inset inside min/max limits in degrees (default: 2.0; pass 0 for exact limits)",
+    )
+    p_stest.add_argument(
+        "--time-ms",
+        type=int,
+        default=1500,
+        help="Smooth move duration per leg in ms (default: 1500)",
+    )
+    p_stest.add_argument(
+        "--hold-ms",
+        type=int,
+        default=500,
+        help="Pause at each limit in ms when using --yes auto mode (default: 500)",
+    )
+    p_stest.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually enable torque and move servos (dry-run by default)",
+    )
+    p_stest.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run sweep automatically without per-move interactive prompts",
+    )
+    p_stest.set_defaults(handler=_cmd_servo_test_limits)
 
     return parser
 

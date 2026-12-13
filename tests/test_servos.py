@@ -16,6 +16,7 @@ from argo_humanoid.calibration.servos import (
     jog_servo,
     monitor_servos,
     probe_servos,
+    sweep_servo_limits,
     sync_usd_servo_limits,
     verify_servos,
 )
@@ -583,6 +584,126 @@ class TestHomingAndUsdLimits(unittest.TestCase):
             self.assertAlmostEqual(bus.permanent_offset_for(11), 0.0, places=2)
             self.assertAlmostEqual(bus.permanent_offset_for(21), 0.0, places=2)
             self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+    def test_limit_sweep_dry_run_defaults_to_direct_drive_and_respects_hw_intersection(self) -> None:
+        buf = io.StringIO()
+        with MockServoBus(torque_enabled=False) as bus:
+            # Tighten HW EEPROM on ID 13 to USD [55.0, 135.0] while config still has [49.9, 143.5]
+            bus.set_angle_limits(13, 55.0, 135.0)
+            res = sweep_servo_limits(bus, margin_deg=2.0, execute=False, out=buf)
+            self.assertFalse(res.executed)
+            self.assertFalse(res.aborted)
+            # Defaults to the 6 direct-drive joints (skipping coupled ankles 11, 12, 21, 22)
+            self.assertEqual([e.servo_id for e in res.entries], [13, 14, 15, 23, 24, 25])
+            by_id = {e.servo_id: e for e in res.entries}
+            self.assertEqual(by_id[13].test_min_deg, 57.0)
+            self.assertEqual(by_id[13].test_max_deg, 133.0)
+            # Torque must remain untouched during dry-run
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+            # --include-ankles covers all 10 servos and emits coupled warning
+            buf2 = io.StringIO()
+            res_all = sweep_servo_limits(bus, include_ankles=True, margin_deg=0.0, execute=False, out=buf2)
+            self.assertEqual(len(res_all.entries), 10)
+            self.assertIn("WARNING: Coupled parallel ankle", buf2.getvalue())
+
+    def test_limit_sweep_interactive_holds_others_at_home_and_disables_torque_on_exit(self) -> None:
+        buf = io.StringIO()
+        # Test IDs [13, 14]:
+        # Prompts: start (''), ID 13 move MIN (''), return HOME (''), move MAX (''), return HOME (''),
+        #          ID 14 skip ('s'), exit torque-off ('').
+        responses = iter(["", "", "", "", "", "s", ""])
+        observed_angles_at_limits: list[tuple[str, float, dict[int, float]]] = []
+
+        with MockServoBus(
+            torque_enabled=False,
+            initial_angles_deg={13: 110.0, 14: 105.0, 23: 95.0},
+        ) as bus:
+            bus.set_angle_limits(13, 55.0, 135.0)
+
+            def _prompt(msg: str) -> str:
+                if "return ID 13 to HOME" in msg:
+                    others = {
+                        j.servo_id: bus.state_for(j.servo_id).angle_deg
+                        for j in bus.config.joints
+                        if j.servo_id != 13
+                    }
+                    observed_angles_at_limits.append((msg, bus.state_for(13).angle_deg, others))
+                return next(responses)
+
+            res = sweep_servo_limits(
+                bus,
+                servo_ids=[13, 14],
+                margin_deg=2.0,
+                time_ms=0,
+                hold_ms=0,
+                execute=True,
+                prompt_fn=_prompt,
+                out=buf,
+            )
+            self.assertTrue(res.executed)
+            self.assertFalse(res.aborted)
+            self.assertTrue(res.torque_disabled_on_exit)
+            # Observed ID 13 at MIN (57.0°) then MAX (133.0°), while all other 9 servos held 120.0°
+            self.assertEqual(len(observed_angles_at_limits), 2)
+            self.assertAlmostEqual(observed_angles_at_limits[0][1], 57.0, places=1)
+            self.assertAlmostEqual(observed_angles_at_limits[1][1], 133.0, places=1)
+            for _msg, _ang, others in observed_angles_at_limits:
+                for sid, oang in others.items():
+                    self.assertAlmostEqual(oang, 120.0, places=1, msg=f"other servo {sid} drifted")
+
+            by_id = {e.servo_id: e for e in res.entries}
+            self.assertAlmostEqual(by_id[13].measured_min_deg or 0.0, 57.0, places=1)
+            self.assertAlmostEqual(by_id[13].measured_max_deg or 0.0, 133.0, places=1)
+            self.assertTrue(by_id[14].skipped)
+            # Returned to home and torque OFF on all servos at exit
+            self.assertAlmostEqual(bus.state_for(13).angle_deg, 120.0, places=1)
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+    def test_limit_sweep_abort_and_keyboard_interrupt_stop_and_release_torque(self) -> None:
+        buf = io.StringIO()
+        # Abort mid-limit ('q' while at MIN) -> must broadcast stop and turn torque OFF
+        responses = iter(["", "", "q"])
+        with MockServoBus(torque_enabled=False) as bus:
+            res = sweep_servo_limits(
+                bus,
+                servo_ids=[13],
+                margin_deg=2.0,
+                time_ms=0,
+                hold_ms=0,
+                execute=True,
+                prompt_fn=lambda _m: next(responses),
+                out=buf,
+            )
+            self.assertTrue(res.aborted)
+            self.assertTrue(res.torque_disabled_on_exit)
+            self.assertGreaterEqual(bus.stop_calls, 1)
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+        # Ctrl+C -> must broadcast stop and turn torque OFF before re-raising
+        buf2 = io.StringIO()
+        calls = 0
+
+        def _ctrl_c(_msg: str) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ""
+            raise KeyboardInterrupt
+
+        with MockServoBus(torque_enabled=False) as bus2:
+            with self.assertRaises(KeyboardInterrupt):
+                sweep_servo_limits(
+                    bus2,
+                    servo_ids=[13],
+                    time_ms=0,
+                    hold_ms=0,
+                    execute=True,
+                    prompt_fn=_ctrl_c,
+                    out=buf2,
+                )
+            self.assertGreaterEqual(bus2.stop_calls, 1)
+            self.assertTrue(all(not bus2.state_for(j.servo_id).torque_enabled for j in bus2.config.joints))
 
 
 if __name__ == "__main__":
