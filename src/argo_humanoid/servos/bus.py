@@ -28,6 +28,7 @@ from .types import (
 # calls tcflush(fd, TCIOFLUSH).
 _TX_DRAIN_MARGIN_S = 0.035
 _TORQUE_RETRY_WAIT_S = 0.008
+_EEPROM_WRITE_SETTLE_S = 0.020
 
 
 def _import_hiwonder_bus() -> Any:
@@ -359,6 +360,8 @@ class HiwonderServoBus:
         srv = self._servo_for(servo_id)
         srv.set_angle_offset(float(offset_deg), permanent=permanent)
         self._mark_tx_bytes(14 if permanent else 7)
+        if not self._simulate:
+            time.sleep(_EEPROM_WRITE_SETTLE_S if permanent else _TORQUE_RETRY_WAIT_S)
 
     def set_angle_limits(self, servo_id: int, min_deg: float, max_deg: float) -> None:
         """Write hardware angle protection limits [min_deg, max_deg] to a servo."""
@@ -369,6 +372,8 @@ class HiwonderServoBus:
         srv = self._servo_for(servo_id)
         srv.set_angle_limits(float(min_deg), float(max_deg))
         self._mark_tx_bytes(10)
+        if not self._simulate:
+            time.sleep(_EEPROM_WRITE_SETTLE_S)
 
     def set_vin_limits(self, servo_id: int, min_mv: int, max_mv: int) -> None:
         """Write hardware voltage protection window [min_mv, max_mv] to a servo."""
@@ -379,6 +384,8 @@ class HiwonderServoBus:
         srv = self._servo_for(servo_id)
         srv.set_vin_limits(int(min_mv), int(max_mv))
         self._mark_tx_bytes(10)
+        if not self._simulate:
+            time.sleep(_EEPROM_WRITE_SETTLE_S)
 
     def set_temp_limit(self, servo_id: int, max_temp_c: int) -> None:
         """Write hardware overheat ceiling (50..100 C) to a servo."""
@@ -387,6 +394,8 @@ class HiwonderServoBus:
         srv = self._servo_for(servo_id)
         srv.set_temp_limit(int(max_temp_c))
         self._mark_tx_bytes(7)
+        if not self._simulate:
+            time.sleep(_EEPROM_WRITE_SETTLE_S)
 
     def stats(self) -> ServoBusStats:
         bus = self._require_open()

@@ -19,11 +19,13 @@ from .calibration.imu import (
 )
 from .calibration.servos import (
     apply_servo_limits,
+    calibrate_servo_homing,
     capture_servo_pose,
     command_servo_pose,
     jog_servo,
     monitor_servos,
     probe_servos,
+    sync_usd_servo_limits,
     verify_servos,
 )
 from .config import ImuConfig, RobotConfig, ServoBusConfig, default_config_path, load_robot_config
@@ -376,6 +378,21 @@ def _cmd_servo_capture(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _save_usd_limits_to_config(
+    cfg: RobotConfig,
+    plans: Sequence,
+    config_path: str | None,
+) -> None:
+    by_id = {p.servo_id: p for p in plans}
+    for j in cfg.servos.joints:
+        plan = by_id.get(j.servo_id)
+        if plan is not None and not plan.coupled:
+            j.min_deg, j.max_deg = plan.target_deg
+    target_path = Path(config_path) if config_path else default_config_path()
+    saved = cfg.save(target_path)
+    print(f"Saved USD-matched angle limits to {saved}")
+
+
 def _cmd_servo_limits(cfg: RobotConfig, args: argparse.Namespace) -> int:
     servo_cfg = _apply_servo_overrides(cfg.servos, args)
     vin_limits = None
@@ -383,6 +400,30 @@ def _cmd_servo_limits(cfg: RobotConfig, args: argparse.Namespace) -> int:
         if args.vin_min is None or args.vin_max is None:
             raise ValueError("Specify both --vin-min and --vin-max together.")
         vin_limits = (args.vin_min, args.vin_max)
+
+    if args.from_usd:
+        usd_path = args.usd or cfg.usd_asset
+        with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+            plans = sync_usd_servo_limits(
+                bus,
+                usd_path,
+                servo_ids=args.ids,
+                exact_usd=args.exact_usd,
+                execute=args.execute,
+            )
+            if vin_limits is not None or args.temp_max is not None:
+                apply_servo_limits(
+                    bus,
+                    apply_angle_limits=False,
+                    vin_limits_mv=vin_limits,
+                    max_temp_c=args.temp_max,
+                    servo_ids=args.ids,
+                    execute=args.execute,
+                )
+        if args.save_config:
+            _save_usd_limits_to_config(cfg, plans, args.config)
+        return 0
+
     with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
         apply_servo_limits(
             bus,
@@ -392,6 +433,39 @@ def _cmd_servo_limits(cfg: RobotConfig, args: argparse.Namespace) -> int:
             servo_ids=args.ids,
             execute=args.execute,
         )
+    return 0
+
+
+def _cmd_servo_calibrate_home(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    usd_path = args.usd or cfg.usd_asset
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        result = calibrate_servo_homing(
+            bus,
+            servo_ids=args.ids,
+            target_deg=args.target_deg,
+            mode=args.mode,
+            hold_others=not args.no_hold_others,
+            move_time_ms=args.move_time_ms,
+            reset=args.reset,
+            dry_run=args.dry_run,
+            permanent=args.permanent,
+            auto_confirm=args.yes,
+        )
+        plans = None
+        if args.sync_usd_limits and not result.aborted:
+            print("")
+            plans = sync_usd_servo_limits(
+                bus,
+                usd_path,
+                servo_ids=args.ids,
+                exact_usd=args.exact_usd,
+                execute=not args.dry_run,
+            )
+    if plans is not None and args.save_config and not result.aborted:
+        _save_usd_limits_to_config(cfg, plans, args.config)
+    if any(e.out_of_range for e in result.entries):
+        return 1
     return 0
 
 
@@ -596,12 +670,103 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_servo_hw_args(p_slim)
     p_slim.add_argument("--apply-angle-limits", action="store_true", help="Write [min_deg, max_deg] from robot.json to each servo")
+    p_slim.add_argument(
+        "--from-usd",
+        action="store_true",
+        help="Compute angle limits from robot.usda centered at 120 deg home (safely clamped to current HW stops by default)",
+    )
+    p_slim.add_argument("--usd", help="Optional override path to robot.usda (default from robot.json)")
+    p_slim.add_argument(
+        "--exact-usd",
+        action="store_true",
+        help="With --from-usd: use exact USD bounds even where wider than current HW stops",
+    )
+    p_slim.add_argument(
+        "--save-config",
+        action="store_true",
+        help="With --from-usd: also save computed limits to configs/robot.json",
+    )
     p_slim.add_argument("--vin-min", type=int, help="Hardware minimum voltage limit in mV (e.g. 9000)")
-    p_slim.add_argument("--vin-max", type=int, help="Hardware maximum voltage limit in mV (e.g. 13500)")
+    p_slim.add_argument("--vin-max", type=int, help="Hardware maximum voltage limit in mV (e.g. 12000)")
     p_slim.add_argument("--temp-max", type=int, help="Hardware overheat cutoff in C (50..100, e.g. 75)")
     p_slim.add_argument("--ids", type=int, nargs="+", help="Optional subset of servo IDs (default: all 10)")
     p_slim.add_argument("--execute", action="store_true", help="Actually write EEPROM limits (dry-run by default)")
     p_slim.set_defaults(handler=_cmd_servo_limits)
+
+    p_shome = srv_sub.add_parser(
+        "calibrate-home",
+        help="Disable torque, manually place servos at 120 deg home, and calibrate hardware middle offsets",
+    )
+    _add_servo_hw_args(p_shome)
+    p_shome.add_argument(
+        "--ids",
+        type=int,
+        nargs="+",
+        help="Optional subset of servo IDs to calibrate (default: all 10)",
+    )
+    p_shome.add_argument(
+        "--target-deg",
+        type=float,
+        default=120.0,
+        help="Desired home angle in raw servo degrees (default: 120.0)",
+    )
+    p_shome.add_argument(
+        "--mode",
+        choices=("all", "step"),
+        default="all",
+        help=(
+            "'all' relaxes all servos together; 'step' releases one servo at a time while moving "
+            "and holding all other servos at 120 deg RAM home (torque turns OFF on exit)"
+        ),
+    )
+    p_shome.add_argument(
+        "--no-hold-others",
+        action="store_true",
+        help="With --mode step: keep all servos limp instead of holding other servos at 120 deg RAM home",
+    )
+    p_shome.add_argument(
+        "--move-time-ms",
+        type=int,
+        default=1000,
+        help="Smooth move duration in ms when homing other servos or confirming final pose (default: 1000)",
+    )
+    p_shome.add_argument(
+        "--reset",
+        action="store_true",
+        help="Reset hardware angle offsets to 0.0 deg instead of capturing a manual pose",
+    )
+    p_shome.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Disable torque and preview computed offsets without writing RAM or EEPROM",
+    )
+    p_shome.add_argument(
+        "--permanent",
+        action="store_true",
+        help="Commit calibrated offsets permanently to servo EEPROM (survives power-cycle)",
+    )
+    p_shome.add_argument(
+        "--yes",
+        action="store_true",
+        help="Capture immediately without interactive prompts (and auto-confirm --permanent)",
+    )
+    p_shome.add_argument(
+        "--sync-usd-limits",
+        action="store_true",
+        help="After homing, also sync direct-drive angle limits to robot.usda around 120 deg",
+    )
+    p_shome.add_argument("--usd", help="Optional override path to robot.usda (default from robot.json)")
+    p_shome.add_argument(
+        "--exact-usd",
+        action="store_true",
+        help="With --sync-usd-limits: use exact USD bounds even where wider than current HW stops",
+    )
+    p_shome.add_argument(
+        "--save-config",
+        action="store_true",
+        help="With --sync-usd-limits: persist synced angle limits to configs/robot.json",
+    )
+    p_shome.set_defaults(handler=_cmd_servo_calibrate_home)
 
     return parser
 

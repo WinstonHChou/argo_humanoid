@@ -173,6 +173,16 @@ uv run argo-setup servo pose --crouch --execute
 uv run argo-setup servo jog --id 15 --delta 5
 uv run argo-setup servo stop
 uv run argo-setup servo torque --off
+
+# 5. Manual 120° homing calibration (captures placed pose, confirms final 120° pose, turns torque OFF on exit)
+uv run argo-setup servo calibrate-home                   # all 10 servos limp together -> confirm 120° pose -> EEPROM prompt -> torque OFF
+uv run argo-setup servo calibrate-home --mode step       # one joint limp at a time; all other servos move to & hold 120° RAM home -> final confirmation -> torque OFF
+uv run argo-setup servo calibrate-home --ids 11 12       # subset of servos
+uv run argo-setup servo calibrate-home --reset           # reset hardware offsets back to 0°
+
+# 6. Keep direct-drive angle limits matched with assets/usd/robot.usda around 120° home
+uv run argo-setup servo limits --from-usd                # preview USD ∩ HW safe limits (dry run)
+uv run argo-setup servo limits --from-usd --execute --save-config
 ```
 
 ---

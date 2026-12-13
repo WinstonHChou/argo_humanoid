@@ -36,15 +36,21 @@ class MockServoBus:
         config: ServoBusConfig | None = None,
         *,
         initial_angles_deg: dict[int, float] | None = None,
+        initial_offsets_deg: dict[int, float] | None = None,
         offline_ids: set[int] | None = None,
         torque_enabled: bool = True,
         vin_mv: int = 11_400,
         temp_c: int = 28,
         simulated_timeouts: int = 0,
+        offset_sign: int = 1,
     ) -> None:
+        if offset_sign not in (-1, 1):
+            raise ValueError(f"offset_sign must be -1 or 1, got {offset_sign}")
         self._config = config or ServoBusConfig()
         self._open = False
         self._offline = set(offline_ids or ())
+        self._offset_sign = offset_sign
+        self._permanent_offsets: dict[int, float] = {}
         self._states: dict[int, _MockServoState] = {}
         for j in self._config.joints:
             ang = (
@@ -52,12 +58,18 @@ class MockServoBus:
                 if initial_angles_deg and j.servo_id in initial_angles_deg
                 else j.home_deg
             )
+            off = (
+                float(initial_offsets_deg[j.servo_id])
+                if initial_offsets_deg and j.servo_id in initial_offsets_deg
+                else 0.0
+            )
+            self._permanent_offsets[j.servo_id] = off
             self._states[j.servo_id] = _MockServoState(
                 servo_id=j.servo_id,
                 online=j.servo_id not in self._offline,
                 angle_deg=ang,
                 commanded_deg=ang,
-                angle_offset_deg=0.0,
+                angle_offset_deg=off,
                 angle_limits_deg=(j.min_deg, j.max_deg),
                 vin_mv=vin_mv,
                 temp_c=temp_c,
@@ -258,18 +270,26 @@ class MockServoBus:
         self._stop_calls += 1
         return True
 
+    def permanent_offset_for(self, servo_id: int) -> float:
+        return self._permanent_offsets[servo_id]
+
     def set_angle_offset(
         self, servo_id: int, offset_deg: float, *, permanent: bool = False
     ) -> None:
-        del permanent
         self._require_open()
         if not (-30.0 <= offset_deg <= 30.0):
             raise ValueError(f"Hiwonder EEPROM angle offset must be in [-30, 30] deg, got {offset_deg}")
         st = self._states[servo_id]
         if not st.online:
             raise RuntimeError(f"Servo {servo_id} is offline")
-        self._writes += 1
-        st.angle_offset_deg = float(offset_deg)
+        self._writes += 2 if permanent else 1
+        # Quantize to Hiwonder's 0.24 deg/tick signed 8-bit register resolution.
+        quantized = round(round(float(offset_deg) / 0.24) * 0.24, 2)
+        delta = quantized - st.angle_offset_deg
+        st.angle_offset_deg = quantized
+        st.angle_deg = round(st.angle_deg - self._offset_sign * delta, 2)
+        if permanent:
+            self._permanent_offsets[servo_id] = quantized
 
     def set_angle_limits(self, servo_id: int, min_deg: float, max_deg: float) -> None:
         self._require_open()

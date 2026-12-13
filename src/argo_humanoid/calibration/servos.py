@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,9 +18,14 @@ from ..servos.types import (
     ServoBusStats,
     ServoRegisterSnapshot,
 )
+from ..usd_limits import ServoUsdLimitPlan, plan_usd_servo_limits
 from .imu import VerificationCheck
 
 PoseName = Literal["home", "crouch"]
+HomeMode = Literal["all", "step"]
+_OFFSET_MIN_DEG = -30.0
+_OFFSET_MAX_DEG = 30.0
+_TICK_DEG = 0.24
 
 
 @dataclass
@@ -712,3 +718,781 @@ def apply_servo_limits(
 
     print(f"\nUpdated hardware limits on {len(joints)} servos.", file=out)
     return target_ids
+
+
+@dataclass
+class ServoHomeEntry:
+    """Per-servo result from manual homing calibration."""
+
+    servo_id: int
+    joint_name: str
+    measured_deg: float
+    old_offset_deg: float
+    new_offset_deg: float
+    readback_deg: float | None
+    out_of_range: bool
+    skipped: bool
+    applied_ram: bool
+    saved_eeprom: bool
+    note: str = ""
+
+
+@dataclass
+class ServoHomeCalibrationResult:
+    """Summary returned by ``calibrate_servo_homing``."""
+
+    target_deg: float
+    mode: HomeMode
+    reset: bool
+    dry_run: bool
+    aborted: bool
+    saved_eeprom: bool
+    entries: list[ServoHomeEntry]
+    confirmed_angles_deg: dict[int, float] = field(default_factory=dict)
+    torque_disabled_on_exit: bool = False
+
+
+def _quantize_offset_deg(offset_deg: float) -> float:
+    return round(round(offset_deg / _TICK_DEG) * _TICK_DEG, 2)
+
+
+def _read_angle_map(bus: ServoBusBackend) -> dict[int, float]:
+    angles = bus.read_angles_deg(poll_hardware=True)
+    return {
+        j.servo_id: float(ang)
+        for j, ang in zip(bus.config.joints, angles, strict=True)
+    }
+
+
+def _print_homing_live_table(
+    bus: ServoBusBackend,
+    target_ids: Sequence[int],
+    old_offsets: dict[int, float],
+    target_deg: float,
+    out: TextIO,
+) -> dict[int, float]:
+    angle_map = _read_angle_map(bus)
+    print(
+        f"{'ID':>3s}  {'Joint':<18s} {'Current':>8s} {'dTarget':>8s} {'OldOff':>7s} {'EstNewOff':>9s}",
+        file=out,
+    )
+    print("-" * 64, file=out)
+    for sid in target_ids:
+        j = bus.config.joint_by_id(sid)
+        ang = angle_map.get(sid, math.nan)
+        old_off = old_offsets[sid]
+        delta = ang - target_deg if math.isfinite(ang) else math.nan
+        est = _quantize_offset_deg(old_off + delta) if math.isfinite(delta) else math.nan
+        est_s = f"{est:+7.2f}°" if math.isfinite(est) else "    NaN "
+        warn = "  [>30°!]" if (math.isfinite(est) and abs(est) > _OFFSET_MAX_DEG) else ""
+        print(
+            f"{sid:3d}  {j.name:<18s} {_fmt_angle(ang)}° {_fmt_delta(delta)}° "
+            f"{old_off:+6.1f}° {est_s}{warn}",
+            file=out,
+        )
+    return angle_map
+
+
+def _calibrate_single_home_entry(
+    bus: ServoBusBackend,
+    *,
+    servo_id: int,
+    joint_name: str,
+    measured: float,
+    old_off: float,
+    target_deg: float,
+    reset: bool,
+    dry_run: bool,
+) -> tuple[ServoHomeEntry, float | None]:
+    """Compute, optionally apply in RAM (while torque is OFF), and verify one servo's offset."""
+    if not math.isfinite(measured):
+        return (
+            ServoHomeEntry(
+                servo_id=servo_id,
+                joint_name=joint_name,
+                measured_deg=measured,
+                old_offset_deg=old_off,
+                new_offset_deg=old_off,
+                readback_deg=None,
+                out_of_range=True,
+                skipped=False,
+                applied_ram=False,
+                saved_eeprom=False,
+                note="invalid angle reading",
+            ),
+            None,
+        )
+
+    if reset:
+        cand_plus = 0.0
+        cand_minus = 0.0
+        delta = 0.0
+    else:
+        delta = measured - target_deg
+        cand_plus = _quantize_offset_deg(old_off + delta)
+        cand_minus = _quantize_offset_deg(old_off - delta)
+
+    in_range_plus = _OFFSET_MIN_DEG <= cand_plus <= _OFFSET_MAX_DEG
+    in_range_minus = _OFFSET_MIN_DEG <= cand_minus <= _OFFSET_MAX_DEG
+
+    if not in_range_plus and not in_range_minus:
+        return (
+            ServoHomeEntry(
+                servo_id=servo_id,
+                joint_name=joint_name,
+                measured_deg=measured,
+                old_offset_deg=old_off,
+                new_offset_deg=cand_plus,
+                readback_deg=None,
+                out_of_range=True,
+                skipped=False,
+                applied_ram=False,
+                saved_eeprom=False,
+                note="EXCEEDS ±30° firmware trim — re-index servo horn on spline",
+            ),
+            None,
+        )
+
+    chosen = cand_plus if in_range_plus else cand_minus
+    readback: float | None = None
+    applied_ram = False
+    note = "dry-run" if dry_run else ("reset to 0°" if reset else "ok")
+    writable_offset: float | None = None
+
+    if not dry_run:
+        bus.set_angle_offset(servo_id, chosen, permanent=False)
+        applied_ram = True
+        rb1 = _read_angle_map(bus).get(servo_id, math.nan)
+        readback = rb1 if math.isfinite(rb1) else None
+
+        # Auto-verify firmware offset sign while torque is OFF (shaft stationary):
+        # if the error grew instead of shrinking toward target_deg, try the opposite sign.
+        if (
+            not reset
+            and readback is not None
+            and abs(delta) >= 1.0
+            and abs(readback - target_deg) > abs(delta) + 0.5
+            and in_range_minus
+            and chosen != cand_minus
+        ):
+            bus.set_angle_offset(servo_id, cand_minus, permanent=False)
+            rb2 = _read_angle_map(bus).get(servo_id, math.nan)
+            if math.isfinite(rb2) and abs(rb2 - target_deg) < abs(readback - target_deg):
+                chosen = cand_minus
+                readback = rb2
+                note = "ok (auto-matched inverted offset sign)"
+            else:
+                bus.set_angle_offset(servo_id, chosen, permanent=False)
+                rb3 = _read_angle_map(bus).get(servo_id, math.nan)
+                readback = rb3 if math.isfinite(rb3) else readback
+        elif (
+            not reset
+            and readback is not None
+            and abs(delta) >= 1.0
+            and abs(readback - measured) < 0.3
+        ):
+            note = "RAM set (firmware pos_read ignores offset; verify with --home)"
+
+        writable_offset = chosen
+
+    return (
+        ServoHomeEntry(
+            servo_id=servo_id,
+            joint_name=joint_name,
+            measured_deg=measured,
+            old_offset_deg=old_off,
+            new_offset_deg=chosen,
+            readback_deg=readback,
+            out_of_range=False,
+            skipped=False,
+            applied_ram=applied_ram,
+            saved_eeprom=False,
+            note=note,
+        ),
+        writable_offset,
+    )
+
+
+def _move_servos_to_home(
+    bus: ServoBusBackend,
+    servo_ids: Sequence[int],
+    target_deg: float,
+    time_ms: int,
+) -> None:
+    """Enable torque on ``servo_ids`` and smoothly move them to ``target_deg`` (RAM home)."""
+    ids = list(servo_ids)
+    if not ids:
+        return
+    bus.set_torque(True, ids)
+    if ids == bus.config.servo_ids:
+        bus.move_sync_deg([target_deg] * len(ids), time_ms=time_ms, start=True)
+    else:
+        for sid in ids:
+            bus.move_single_deg(sid, target_deg, time_ms=time_ms)
+    if time_ms > 0:
+        time.sleep(time_ms / 1000.0 + 0.12)
+
+
+def _confirm_home_pose(
+    bus: ServoBusBackend,
+    online_ids: Sequence[int],
+    target_deg: float,
+    move_time_ms: int,
+    ram_offsets: dict[int, float],
+    out: TextIO,
+) -> dict[int, float]:
+    """Move all online servos to ``target_deg`` and print live position confirmation table."""
+    print(
+        f"\n=== Homing Pose Confirmation (moving {len(online_ids)} servo(s) to {target_deg:.1f}° "
+        f"over {move_time_ms} ms) ===",
+        file=out,
+    )
+    _move_servos_to_home(bus, online_ids, target_deg, move_time_ms)
+    angle_map = _read_angle_map(bus)
+    confirmed: dict[int, float] = {}
+
+    print(
+        f"{'ID':>3s}  {'Joint':<18s} {'Target':>8s} {'Measured':>8s} {'Error':>8s} {'RAMOff':>8s}",
+        file=out,
+    )
+    print("-" * 64, file=out)
+    for sid in online_ids:
+        j = bus.config.joint_by_id(sid)
+        ang = angle_map.get(sid, math.nan)
+        confirmed[sid] = ang
+        err = ang - target_deg if math.isfinite(ang) else math.nan
+        off = ram_offsets.get(sid, 0.0)
+        print(
+            f"{sid:3d}  {j.name:<18s} {target_deg:7.1f}° {_fmt_angle(ang)}° "
+            f"{_fmt_delta(err)}° {off:+7.2f}°",
+            file=out,
+        )
+    return confirmed
+
+
+def calibrate_servo_homing(
+    bus: ServoBusBackend,
+    *,
+    servo_ids: Sequence[int] | None = None,
+    target_deg: float = 120.0,
+    mode: HomeMode = "all",
+    hold_others: bool = True,
+    move_time_ms: int = 1000,
+    reset: bool = False,
+    dry_run: bool = False,
+    permanent: bool = False,
+    auto_confirm: bool = False,
+    prompt_fn: Callable[[str], str] = input,
+    out: TextIO = sys.stdout,
+) -> ServoHomeCalibrationResult:
+    """Manually calibrate Hiwonder middle offsets so the placed pose equals ``target_deg`` (120°).
+
+    Workflow:
+    1. Verifies all targeted servos are online and reads their existing EEPROM angle offsets.
+    2. In ``mode="all"`` (or ``reset=True``), disables torque on all targeted servos so the
+       robot can be positioned freely by hand.
+       In ``mode="step"`` with ``hold_others=True`` (default), enables torque on every OTHER
+       online servo, moves them smoothly to their RAM homing position (``target_deg``), and
+       disables torque ONLY on the currently active servo so you can clearly identify and align
+       it against the straight robot. After each servo is captured, its RAM offset is written
+       while limp, and it is locked back at ``target_deg`` before moving to the next servo.
+    3. Unless ``dry_run=True``, moves all online servos to ``target_deg`` with torque ON so you
+       can visually confirm every servo is physically at the right homing position before
+       committing offsets permanently to EEPROM (``kSaveAngleOffset``).
+    4. Always disables torque on all online servos before returning (including on abort or
+       ``Ctrl+C``).
+    """
+    if not (0.0 <= target_deg <= 240.0):
+        raise ValueError(f"target_deg must be in [0, 240], got {target_deg}")
+    if move_time_ms < 0 or move_time_ms > 10_000:
+        raise ValueError(f"move_time_ms must be in [0, 10000], got {move_time_ms}")
+
+    cfg = bus.config
+    target_ids = list(servo_ids) if servo_ids is not None else cfg.servo_ids
+    if not target_ids:
+        raise ValueError("No target servos specified.")
+
+    # Validate IDs exist in config
+    for sid in target_ids:
+        cfg.joint_by_id(sid)
+
+    snaps_by_id = {s.servo_id: s for s in bus.inspect_all()}
+    offline = [sid for sid in target_ids if not snaps_by_id[sid].online]
+    if offline:
+        raise RuntimeError(
+            f"Cannot calibrate homing: servo(s) {offline} are offline. "
+            "Check wiring/power and run `argo-setup servo probe`."
+        )
+
+    online_ids = [j.servo_id for j in cfg.joints if snaps_by_id[j.servo_id].online]
+    all_old_offsets = {
+        sid: (
+            float(snaps_by_id[sid].angle_offset_deg)
+            if math.isfinite(snaps_by_id[sid].angle_offset_deg)
+            else 0.0
+        )
+        for sid in online_ids
+    }
+    old_offsets = {sid: all_old_offsets[sid] for sid in target_ids}
+    ram_offsets = dict(all_old_offsets)
+
+    step_hold = (mode == "step") and (not reset) and hold_others
+    action_hdr = (
+        "RESET OFFSETS TO 0°"
+        if reset
+        else f"MANUAL HOMING -> {target_deg:.1f}° ({mode.upper()})"
+    )
+    print(f"=== Argo Servo Homing Calibration: {action_hdr} ===", file=out)
+
+    entries: list[ServoHomeEntry] = []
+    writable: list[tuple[int, float]] = []
+    confirmed_angles: dict[int, float] = {}
+    torque_may_be_on = any(snaps_by_id[sid].torque_enabled for sid in online_ids)
+    torque_off_done = False
+
+    def _release_all_torque(*, prompt_user: bool) -> None:
+        nonlocal torque_may_be_on, torque_off_done
+        if torque_may_be_on and prompt_user and not auto_confirm:
+            prompt_fn(
+                "\nSupport the robot — press [Enter] to turn OFF torque on all servos and exit: "
+            )
+        bus.set_torque(False, online_ids)
+        torque_may_be_on = False
+        torque_off_done = True
+        print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
+    try:
+        if reset or mode == "all":
+            # Disable torque across all online servos before manual positioning or reset.
+            bus.set_torque(False, online_ids)
+            torque_may_be_on = False
+            torque_off_done = True
+            print(
+                f"Torque DISABLED on {len(online_ids)} online servo(s). "
+                "Support the robot — all joints are now limp.\n",
+                file=out,
+            )
+
+            captured: dict[int, float] = {}
+            if reset:
+                angle_map = _read_angle_map(bus)
+                for sid in target_ids:
+                    captured[sid] = angle_map[sid]
+            else:
+                angle_map = _print_homing_live_table(bus, target_ids, old_offsets, target_deg, out)
+                if auto_confirm:
+                    for sid in target_ids:
+                        captured[sid] = angle_map[sid]
+                else:
+                    print(
+                        f"\nManually rotate each servo to its desired {target_deg:.1f}° homing pose.",
+                        file=out,
+                    )
+                    while True:
+                        resp = prompt_fn(
+                            "Press [Enter] to capture pose, 'r' + Enter to refresh readings, or 'q' to abort: "
+                        ).strip().lower()
+                        if resp == "q":
+                            print("Aborted — no servo offsets were modified.", file=out)
+                            return ServoHomeCalibrationResult(
+                                target_deg=target_deg,
+                                mode=mode,
+                                reset=reset,
+                                dry_run=dry_run,
+                                aborted=True,
+                                saved_eeprom=False,
+                                entries=[],
+                                torque_disabled_on_exit=True,
+                            )
+                        angle_map = _print_homing_live_table(
+                            bus, target_ids, old_offsets, target_deg, out
+                        )
+                        if resp == "":
+                            for sid in target_ids:
+                                captured[sid] = angle_map[sid]
+                            break
+
+            for sid in target_ids:
+                j = cfg.joint_by_id(sid)
+                entry, chosen = _calibrate_single_home_entry(
+                    bus,
+                    servo_id=sid,
+                    joint_name=j.name,
+                    measured=captured[sid],
+                    old_off=old_offsets[sid],
+                    target_deg=target_deg,
+                    reset=reset,
+                    dry_run=dry_run,
+                )
+                entries.append(entry)
+                if chosen is not None:
+                    writable.append((sid, chosen))
+                    ram_offsets[sid] = chosen
+        else:
+            # Step-by-step per-joint capture
+            if step_hold:
+                print(
+                    f"Stepping through {len(target_ids)} servo(s): all other online servos will "
+                    f"enable torque and hold at their RAM homing position ({target_deg:.1f}°) "
+                    "while ONLY the active joint is released (torque OFF).",
+                    file=out,
+                )
+                if not auto_confirm:
+                    start_resp = prompt_fn(
+                        f"Support the robot — press [Enter] to move other servos to {target_deg:.1f}° "
+                        "home and begin (or 'q' to abort): "
+                    ).strip().lower()
+                    if start_resp == "q":
+                        print("Aborted — no servo offsets were modified.", file=out)
+                        _release_all_torque(prompt_user=False)
+                        return ServoHomeCalibrationResult(
+                            target_deg=target_deg,
+                            mode=mode,
+                            reset=reset,
+                            dry_run=dry_run,
+                            aborted=True,
+                            saved_eeprom=False,
+                            entries=[],
+                            torque_disabled_on_exit=True,
+                        )
+            else:
+                bus.set_torque(False, online_ids)
+                torque_may_be_on = False
+                torque_off_done = True
+                print(
+                    f"Torque DISABLED on {len(online_ids)} online servo(s). "
+                    f"Stepping through each joint to calibrate to {target_deg:.1f}°.",
+                    file=out,
+                )
+
+            lock_move_ms = min(move_time_ms, 500)
+            for idx, sid in enumerate(target_ids):
+                j = cfg.joint_by_id(sid)
+                old_off = old_offsets[sid]
+
+                if step_hold:
+                    bus.set_torque(False, [sid])
+                    if idx == 0:
+                        others = [oid for oid in online_ids if oid != sid]
+                        if others:
+                            print(
+                                f"Moving {len(others)} other online servo(s) to {target_deg:.1f}° "
+                                f"RAM home over {move_time_ms} ms...",
+                                file=out,
+                            )
+                            _move_servos_to_home(bus, others, target_deg, move_time_ms)
+                            torque_may_be_on = True
+                            torque_off_done = False
+                    print(
+                        f"\n>>> [{idx + 1}/{len(target_ids)}] Active servo ID {sid:2d} ({j.name}): "
+                        f"torque OFF (all other servos held at {target_deg:.1f}° RAM home)",
+                        file=out,
+                    )
+                else:
+                    print(
+                        f"\n>>> [{idx + 1}/{len(target_ids)}] Active servo ID {sid:2d} ({j.name})",
+                        file=out,
+                    )
+
+                captured_ang: float | None = None
+                skipped_joint = False
+                while True:
+                    ang = _read_angle_map(bus).get(sid, math.nan)
+                    delta = ang - target_deg if math.isfinite(ang) else math.nan
+                    est = _quantize_offset_deg(old_off + delta) if math.isfinite(delta) else math.nan
+                    warn = "  [>30°!]" if (math.isfinite(est) and abs(est) > _OFFSET_MAX_DEG) else ""
+                    print(
+                        f"  ID {sid:2d} ({j.name}): current={_fmt_angle(ang)}° "
+                        f"(delta={_fmt_delta(delta)}°, old_off={old_off:+.1f}°, est_new_off={est:+.2f}°){warn}",
+                        file=out,
+                    )
+                    if auto_confirm:
+                        captured_ang = ang
+                        break
+                    action_hint = f"capture & hold {target_deg:.1f}°" if step_hold else "capture"
+                    resp = prompt_fn(
+                        f"  [Enter]={action_hint} ID {sid}, 'r'=refresh, 's'=skip, 'q'=abort: "
+                    ).strip().lower()
+                    if resp == "q":
+                        # Disable torque before rolling back RAM offsets so nothing jumps.
+                        _release_all_torque(prompt_user=False)
+                        if writable:
+                            modified_ids = [msid for msid, _ in writable]
+                            for msid in modified_ids:
+                                bus.set_angle_offset(msid, old_offsets[msid], permanent=False)
+                            print(
+                                f"Aborted — restored original RAM offsets on servo(s) {modified_ids}.",
+                                file=out,
+                            )
+                        else:
+                            print("Aborted — no servo offsets were modified.", file=out)
+                        return ServoHomeCalibrationResult(
+                            target_deg=target_deg,
+                            mode=mode,
+                            reset=reset,
+                            dry_run=dry_run,
+                            aborted=True,
+                            saved_eeprom=False,
+                            entries=[],
+                            torque_disabled_on_exit=True,
+                        )
+                    if resp == "s":
+                        skipped_joint = True
+                        break
+                    if resp == "":
+                        captured_ang = _read_angle_map(bus).get(sid, math.nan)
+                        break
+
+                if skipped_joint:
+                    entries.append(
+                        ServoHomeEntry(
+                            servo_id=sid,
+                            joint_name=j.name,
+                            measured_deg=math.nan,
+                            old_offset_deg=old_off,
+                            new_offset_deg=old_off,
+                            readback_deg=None,
+                            out_of_range=False,
+                            skipped=True,
+                            applied_ram=False,
+                            saved_eeprom=False,
+                            note="skipped",
+                        )
+                    )
+                    if step_hold:
+                        _move_servos_to_home(bus, [sid], target_deg, lock_move_ms)
+                        torque_may_be_on = True
+                        torque_off_done = False
+                        print(f"  Returned ID {sid:2d} to {target_deg:.1f}° RAM home (torque ON).", file=out)
+                    continue
+
+                assert captured_ang is not None
+                # Apply RAM offset while THIS servo still has torque OFF (zero jump),
+                # then lock it back at its RAM homing position (target_deg).
+                entry, chosen = _calibrate_single_home_entry(
+                    bus,
+                    servo_id=sid,
+                    joint_name=j.name,
+                    measured=captured_ang,
+                    old_off=old_off,
+                    target_deg=target_deg,
+                    reset=False,
+                    dry_run=dry_run,
+                )
+                entries.append(entry)
+                if chosen is not None:
+                    writable.append((sid, chosen))
+                    ram_offsets[sid] = chosen
+                rb_msg = f", readback={entry.readback_deg:.1f}°" if entry.readback_deg is not None else ""
+                print(
+                    f"  Captured ID {sid:2d}: measured={_fmt_angle(entry.measured_deg)}° -> "
+                    f"new_off={entry.new_offset_deg:+.2f}°{rb_msg} ({entry.note})",
+                    file=out,
+                )
+                if step_hold:
+                    _move_servos_to_home(bus, [sid], target_deg, lock_move_ms)
+                    torque_may_be_on = True
+                    torque_off_done = False
+                    print(f"  Held ID {sid:2d} at {target_deg:.1f}° RAM home (torque ON).", file=out)
+
+        # Print calibration summary table
+        print(
+            f"\n{'ID':>3s}  {'Joint':<18s} {'Measured':>8s} {'OldOff':>7s} "
+            f"{'NewOff':>8s} {'Readback':>8s}  Status",
+            file=out,
+        )
+        print("-" * 82, file=out)
+        for e in entries:
+            rb_s = f"{e.readback_deg:7.1f}°" if e.readback_deg is not None else "    n/a "
+            print(
+                f"{e.servo_id:3d}  {e.joint_name:<18s} {_fmt_angle(e.measured_deg)}° "
+                f"{e.old_offset_deg:+6.1f}° {e.new_offset_deg:+7.2f}° {rb_s}  {e.note}",
+                file=out,
+            )
+
+        out_of_range_ids = [e.servo_id for e in entries if e.out_of_range]
+        if out_of_range_ids:
+            print(
+                f"\nWARNING: Servo(s) {out_of_range_ids} require > ±30° trim. "
+                "Mechanically re-index the servo horn on the spline closer to 120°, then re-run.",
+                file=out,
+            )
+
+        if dry_run:
+            print("\nDry run only — no RAM or EEPROM offsets were written.", file=out)
+            _release_all_torque(prompt_user=torque_may_be_on)
+            return ServoHomeCalibrationResult(
+                target_deg=target_deg,
+                mode=mode,
+                reset=reset,
+                dry_run=True,
+                aborted=False,
+                saved_eeprom=False,
+                entries=entries,
+                torque_disabled_on_exit=True,
+            )
+
+        # Final physical homing confirmation: move ALL online servos to target_deg with torque ON
+        # so the user can visually verify every joint sits at the right physical position.
+        run_confirmation = True
+        if not step_hold and not auto_confirm:
+            conf_resp = prompt_fn(
+                f"\nSupport the robot — press [Enter] to enable torque and move all servos to "
+                f"{target_deg:.1f}° to confirm physical positions (or 's' to skip): "
+            ).strip().lower()
+            run_confirmation = conf_resp != "s"
+
+        if run_confirmation:
+            confirm_ms = min(move_time_ms, 500) if step_hold else move_time_ms
+            confirmed_angles = _confirm_home_pose(
+                bus, online_ids, target_deg, confirm_ms, ram_offsets, out
+            )
+            torque_may_be_on = True
+            torque_off_done = False
+
+        commit_eeprom = False
+        if writable:
+            if permanent and auto_confirm:
+                commit_eeprom = True
+            elif not auto_confirm:
+                prompt_msg = (
+                    "\nConfirm every servo is physically at the right homing position. "
+                    "Save offsets permanently to servo EEPROM? [y/N]: "
+                )
+                ans = prompt_fn(prompt_msg).strip().lower()
+                commit_eeprom = ans in ("y", "yes")
+
+        if commit_eeprom:
+            for sid, off in writable:
+                bus.set_angle_offset(sid, off, permanent=True)
+            entry_by_id = {e.servo_id: e for e in entries}
+            for sid, _ in writable:
+                entry_by_id[sid].saved_eeprom = True
+            print(f"Saved angle offsets permanently to EEPROM for {len(writable)} servo(s).", file=out)
+        elif writable:
+            print(
+                "Offsets applied in RAM only (will reset on power-cycle). "
+                "Pass --permanent to commit to EEPROM.",
+                file=out,
+            )
+
+        _release_all_torque(prompt_user=torque_may_be_on)
+
+        return ServoHomeCalibrationResult(
+            target_deg=target_deg,
+            mode=mode,
+            reset=reset,
+            dry_run=False,
+            aborted=False,
+            saved_eeprom=commit_eeprom,
+            entries=entries,
+            confirmed_angles_deg=confirmed_angles,
+            torque_disabled_on_exit=True,
+        )
+    finally:
+        if not torque_off_done:
+            with contextlib.suppress(Exception):
+                bus.set_torque(False, online_ids)
+                print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
+
+def sync_usd_servo_limits(
+    bus: ServoBusBackend,
+    usd_path: str | Path,
+    *,
+    servo_ids: Sequence[int] | None = None,
+    exact_usd: bool = False,
+    execute: bool = False,
+    out: TextIO = sys.stdout,
+) -> list[ServoUsdLimitPlan]:
+    """Preview or write hardware angle limits matched to ``robot.usda`` around ``120.0°`` home.
+
+    By default (``exact_usd=False``), direct-drive USD limits are safely
+    intersected with each servo's current hardware EEPROM limits so mechanical
+    hard stops are never widened. Coupled parallel ankle servos (IDs 11, 12,
+    21, 22) retain their mechanical limits.
+    """
+    cfg = bus.config
+    target_ids = list(servo_ids) if servo_ids is not None else cfg.servo_ids
+    joints = [cfg.joint_by_id(sid) for sid in target_ids]
+
+    snaps = bus.inspect_all()
+    current_hw: dict[int, tuple[float, float]] = {}
+    offline_ids: set[int] = set()
+    for s in snaps:
+        if s.online:
+            current_hw[s.servo_id] = s.angle_limits_deg
+        else:
+            offline_ids.add(s.servo_id)
+
+    plans = plan_usd_servo_limits(
+        joints,
+        usd_path,
+        current_hw_limits=current_hw,
+        exact_usd=exact_usd,
+    )
+
+    mode_lbl = "EXACT USD" if exact_usd else "USD ∩ HW SAFE"
+    print(
+        f"=== Argo Servo Limits from USD ({mode_lbl}, {'EXECUTE' if execute else 'DRY RUN'}) ===",
+        file=out,
+    )
+    print(f"USD: {usd_path} (home_deg = 120.0°)", file=out)
+    print(
+        f"{'ID':>3s}  {'Joint':<18s} {'USD Limit':>14s} {'USD@120°':>14s} "
+        f"{'Current HW':>14s} {'Target':>14s}  Note",
+        file=out,
+    )
+    print("-" * 108, file=out)
+    for p in plans:
+        usd_s = (
+            f"[{p.usd_limit.lower_deg:+5.1f},{p.usd_limit.upper_deg:+5.1f}]"
+            if p.usd_limit is not None
+            else "     n/a      "
+        )
+        mapped_s = (
+            f"[{p.usd_servo_deg[0]:5.1f},{p.usd_servo_deg[1]:5.1f}]"
+            if p.usd_servo_deg is not None
+            else "   coupled    "
+        )
+        hw_s = (
+            f"[{p.current_hw_deg[0]:5.1f},{p.current_hw_deg[1]:5.1f}]"
+            if p.current_hw_deg is not None
+            else "   OFFLINE    "
+        )
+        tgt_s = f"[{p.target_deg[0]:5.1f},{p.target_deg[1]:5.1f}]"
+        print(
+            f"{p.servo_id:3d}  {p.joint_name:<18s} {usd_s:>14s} {mapped_s:>14s} "
+            f"{hw_s:>14s} {tgt_s:>14s}  {p.note}",
+            file=out,
+        )
+
+    if any(p.widens_hw for p in plans):
+        print(
+            "\nWARNING: --exact-usd widens one or more limits past current hardware stops. "
+            "Verify physical clearance before commanding full range!",
+            file=out,
+        )
+
+    if not execute:
+        print(
+            "\nDry run only — pass --execute to write EEPROM angle limits "
+            "(and optionally --save-config to update configs/robot.json).",
+            file=out,
+        )
+        return plans
+
+    missing = [p.servo_id for p in plans if not p.coupled and p.servo_id in offline_ids]
+    if missing:
+        raise RuntimeError(f"Cannot write USD limits: servo(s) {missing} are offline.")
+
+    written = 0
+    for p in plans:
+        if p.coupled:
+            continue
+        bus.set_angle_limits(p.servo_id, p.target_deg[0], p.target_deg[1])
+        written += 1
+
+    print(f"\nWrote USD-matched EEPROM angle limits on {written} direct-drive servo(s).", file=out)
+    return plans
+

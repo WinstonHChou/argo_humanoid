@@ -14,23 +14,29 @@ from .imu import (
     verify_imu_calibration,
 )
 from .servos import (
+    ServoHomeCalibrationResult,
+    ServoHomeEntry,
     ServoJogResult,
     ServoMonitorSummary,
     ServoPoseResult,
     ServoProbeReport,
     ServoVerificationResult,
     apply_servo_limits,
+    calibrate_servo_homing,
     capture_servo_pose,
     command_servo_pose,
     jog_servo,
     monitor_servos,
     probe_servos,
+    sync_usd_servo_limits,
     verify_servos,
 )
 
 __all__ = [
     "ImuCalibrationReport",
     "ImuVerificationResult",
+    "ServoHomeCalibrationResult",
+    "ServoHomeEntry",
     "ServoJogResult",
     "ServoMonitorSummary",
     "ServoPoseResult",
@@ -39,6 +45,7 @@ __all__ = [
     "VerificationCheck",
     "apply_imu_tare",
     "apply_servo_limits",
+    "calibrate_servo_homing",
     "capture_servo_pose",
     "command_servo_pose",
     "configure_imu_mounting",
@@ -50,6 +57,7 @@ __all__ = [
     "probe_servos",
     "reset_imu_dcd",
     "run_imu_calibration",
+    "sync_usd_servo_limits",
     "verify_imu_calibration",
     "verify_servos",
 ]

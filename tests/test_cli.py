@@ -109,7 +109,27 @@ class TestCli(unittest.TestCase):
         self.assertEqual(main(["servo", "jog", "--mock", "--id", "15", "--delta", "5", "--execute"]), 0)
         self.assertEqual(main(["servo", "capture", "--mock", "--target", "home"]), 0)
         self.assertEqual(
-            main(["servo", "limits", "--mock", "--vin-min", "9000", "--vin-max", "13500", "--temp-max", "75"]),
+            main(["servo", "limits", "--mock", "--vin-min", "9000", "--vin-max", "12000", "--temp-max", "75"]),
+            0,
+        )
+        self.assertEqual(main(["servo", "limits", "--mock", "--from-usd"]), 0)
+        self.assertEqual(main(["servo", "limits", "--mock", "--from-usd", "--execute"]), 0)
+        self.assertEqual(
+            main([
+                "servo", "calibrate-home", "--mock", "--yes", "--permanent",
+                "--move-time-ms", "0", "--sync-usd-limits",
+            ]),
+            0,
+        )
+        self.assertEqual(
+            main([
+                "servo", "calibrate-home", "--mock", "--mode", "step",
+                "--yes", "--move-time-ms", "0", "--ids", "13", "14", "15",
+            ]),
+            0,
+        )
+        self.assertEqual(
+            main(["servo", "calibrate-home", "--mock", "--reset", "--yes", "--move-time-ms", "0"]),
             0,
         )
 

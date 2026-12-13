@@ -10,15 +10,18 @@ from unittest import mock
 
 from argo_humanoid.calibration.servos import (
     apply_servo_limits,
+    calibrate_servo_homing,
     capture_servo_pose,
     command_servo_pose,
     jog_servo,
     monitor_servos,
     probe_servos,
+    sync_usd_servo_limits,
     verify_servos,
 )
 from argo_humanoid.config import ServoBusConfig
 from argo_humanoid.servos import HiwonderServoBus, MockServoBus
+from argo_humanoid.usd_limits import load_usd_joint_limits, plan_usd_servo_limits
 
 
 class TestServoWorkflows(unittest.TestCase):
@@ -356,6 +359,230 @@ class TestHiwonderWrapperContract(unittest.TestCase):
         retried_ids = [c[1] for c in fake_bus.calls if c[0] == "try_set_torque"]
         for expected_id in (15, 21, 22, 23, 24, 25):
             self.assertIn(expected_id, retried_ids)
+
+
+class TestHomingAndUsdLimits(unittest.TestCase):
+    def test_usd_limit_parsing_and_safe_vs_exact_sync(self) -> None:
+        usd_limits = load_usd_joint_limits("assets/usd/robot.usda")
+        self.assertEqual(len(usd_limits), 10)
+        self.assertEqual((usd_limits["right_knee_pitch"].lower_deg, usd_limits["right_knee_pitch"].upper_deg), (-15.0, 65.0))
+        self.assertEqual((usd_limits["right_hip_roll"].lower_deg, usd_limits["right_hip_roll"].upper_deg), (-50.0, 15.0))
+        self.assertEqual((usd_limits["left_hip_roll"].lower_deg, usd_limits["left_hip_roll"].upper_deg), (-15.0, 50.0))
+
+        cfg = ServoBusConfig()
+        hw = {j.servo_id: (j.min_deg, j.max_deg) for j in cfg.joints}
+        safe_plans = {p.servo_id: p for p in plan_usd_servo_limits(cfg.joints, "assets/usd/robot.usda", current_hw_limits=hw)}
+        # Knees tighten cleanly to [55.0, 135.0] inside mechanical stops
+        self.assertEqual(safe_plans[13].target_deg, (55.0, 135.0))
+        self.assertEqual(safe_plans[23].target_deg, (55.0, 135.0))
+        # Hip pitches clamp rear stop to HW while tightening front stop to USD (210 / 30)
+        self.assertEqual(safe_plans[15].target_deg, (84.5, 210.0))
+        self.assertEqual(safe_plans[25].target_deg, (30.0, 160.3))
+        # Hip rolls keep tighter HW stops
+        self.assertEqual(safe_plans[14].target_deg, (75.6, 130.6))
+        self.assertEqual(safe_plans[24].target_deg, (106.3, 166.8))
+        # Parallel ankles remain coupled and unchanged
+        for sid in (11, 12, 21, 22):
+            self.assertTrue(safe_plans[sid].coupled)
+            self.assertEqual(safe_plans[sid].target_deg, hw[sid])
+
+        # Execute safe sync against MockServoBus
+        buf = io.StringIO()
+        with MockServoBus(cfg) as bus:
+            sync_usd_servo_limits(bus, "assets/usd/robot.usda", execute=True, out=buf)
+            self.assertEqual(bus.state_for(13).angle_limits_deg, (55.0, 135.0))
+            self.assertEqual(bus.state_for(15).angle_limits_deg, (84.5, 210.0))
+            self.assertEqual(bus.state_for(25).angle_limits_deg, (30.0, 160.3))
+            # Exact USD widens hip pitch past current HW stops and prints warning
+            buf2 = io.StringIO()
+            plans_exact = sync_usd_servo_limits(bus, "assets/usd/robot.usda", exact_usd=True, execute=False, out=buf2)
+            self.assertTrue(any(p.widens_hw for p in plans_exact))
+            self.assertIn("WARNING: --exact-usd widens", buf2.getvalue())
+
+    def test_manual_homing_disables_torque_and_commits_eeprom(self) -> None:
+        buf = io.StringIO()
+        # Simulate manually placed servos slightly off 120.0 with pre-existing offset on ID 11.
+        # Prompts: refresh ('r'), capture (''), confirm move (''), save EEPROM ('y'), release torque ('').
+        answers = iter(["r", "", "", "y", ""])
+        torque_during_eeprom_prompt: list[bool] = []
+        with MockServoBus(
+            torque_enabled=True,
+            initial_angles_deg={11: 124.8, 15: 115.2, 23: 105.0},
+            initial_offsets_deg={11: 2.4},
+        ) as bus:
+            def _prompt(msg: str) -> str:
+                if "Save offsets permanently" in msg:
+                    # During final confirmation, all online servos must be holding 120.0 with torque ON.
+                    torque_during_eeprom_prompt.extend(
+                        bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints
+                    )
+                return next(answers)
+
+            res = calibrate_servo_homing(
+                bus,
+                servo_ids=[11, 15],
+                move_time_ms=0,
+                prompt_fn=_prompt,
+                out=buf,
+            )
+            self.assertFalse(res.aborted)
+            self.assertTrue(res.saved_eeprom)
+            self.assertTrue(res.torque_disabled_on_exit)
+            # Confirmation phase held all 10 servos at 120.0° with torque ON
+            self.assertEqual(len(torque_during_eeprom_prompt), 10)
+            self.assertTrue(all(torque_during_eeprom_prompt))
+            self.assertEqual(len(res.confirmed_angles_deg), 10)
+            for sid in bus.config.servo_ids:
+                self.assertAlmostEqual(res.confirmed_angles_deg[sid], 120.0, places=1)
+            # On exit, ALL servos must have torque disabled
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+            # Physical angles remain at 120.0° and EEPROM offsets were persisted
+            self.assertAlmostEqual(bus.state_for(11).angle_deg, 120.0, places=1)
+            self.assertAlmostEqual(bus.state_for(15).angle_deg, 120.0, places=1)
+            self.assertAlmostEqual(bus.permanent_offset_for(11), 7.2, places=1)
+            self.assertAlmostEqual(bus.permanent_offset_for(15), -4.8, places=1)
+
+    def test_manual_homing_step_mode_holds_others_at_ram_home_and_turns_off_on_exit(self) -> None:
+        buf = io.StringIO()
+        # Step through 3 servos: skip 12, capture 13 (inverted firmware sign), capture 15 (needs >30 deg).
+        # Start with non-target servos AWAY from 120.0° to verify step mode automatically moves them
+        # to their 120.0° RAM homing position and locks each finished servo back at 120.0°.
+        # Prompts: start (''), skip 12 ('s'), capture 13 (''), capture 15 (''), decline EEPROM ('n'), exit torque-off ('').
+        responses = iter(["", "s", "", "", "n", ""])
+        observed_limp_sets: list[set[int]] = []
+        observed_other_angles: list[dict[int, float]] = []
+
+        with MockServoBus(
+            torque_enabled=False,
+            offset_sign=-1,
+            initial_angles_deg={12: 112.0, 13: 105.0, 14: 108.0, 15: 135.0, 23: 92.0},
+            initial_offsets_deg={13: 0.0, 15: 0.0},
+        ) as bus:
+            def _prompt(msg: str) -> str:
+                if "capture & hold" in msg:
+                    limp = {
+                        j.servo_id
+                        for j in bus.config.joints
+                        if not bus.state_for(j.servo_id).torque_enabled
+                    }
+                    observed_limp_sets.append(limp)
+                    observed_other_angles.append(
+                        {
+                            j.servo_id: bus.state_for(j.servo_id).angle_deg
+                            for j in bus.config.joints
+                            if j.servo_id not in limp
+                        }
+                    )
+                    # Simulate the operator manually rotating the currently limp joint by hand
+                    # to its desired physical homing position before pressing Enter.
+                    if limp == {13}:
+                        bus.state_for(13).angle_deg = 126.0
+                    elif limp == {15}:
+                        bus.state_for(15).angle_deg = 162.0
+                return next(responses)
+
+            res = calibrate_servo_homing(
+                bus,
+                servo_ids=[12, 13, 15],
+                mode="step",
+                move_time_ms=0,
+                prompt_fn=_prompt,
+                out=buf,
+            )
+            self.assertEqual(observed_limp_sets, [{12}, {13}, {15}])
+            # At every step, every OTHER torque-ON servo must sit at its 120.0° RAM homing position.
+            for others_map in observed_other_angles:
+                self.assertEqual(len(others_map), 9)
+                for sid, ang in others_map.items():
+                    self.assertAlmostEqual(ang, 120.0, places=1, msg=f"other servo {sid} not at 120°")
+
+            # Final confirmation table must cover all 10 online servos at 120.0°.
+            self.assertEqual(len(res.confirmed_angles_deg), 10)
+            for sid, ang in res.confirmed_angles_deg.items():
+                self.assertAlmostEqual(ang, 120.0, places=1, msg=f"confirmed servo {sid} not at 120°")
+
+            # At end of program, torque MUST be OFF on all servos.
+            self.assertTrue(res.torque_disabled_on_exit)
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+            by_id = {e.servo_id: e for e in res.entries}
+            self.assertTrue(by_id[12].skipped)
+            # Auto-detected inverted sign so readback lands on 120.0
+            self.assertAlmostEqual(by_id[13].new_offset_deg, -6.0, places=1)
+            self.assertAlmostEqual(bus.state_for(13).angle_deg, 120.0, places=1)
+            self.assertIn("inverted", by_id[13].note)
+            # Servo 15 requires +42 deg (> 30 deg) -> flagged out_of_range
+            self.assertTrue(by_id[15].out_of_range)
+            self.assertFalse(res.saved_eeprom)
+
+    def test_manual_homing_step_mode_abort_restores_ram_offsets_and_disables_torque(self) -> None:
+        buf = io.StringIO()
+        # Prompts: start (''), capture 13 (''), abort on 14 ('q')
+        responses = iter(["", "", "q"])
+        with MockServoBus(
+            torque_enabled=False,
+            initial_angles_deg={13: 124.8, 14: 118.0},
+            initial_offsets_deg={13: 1.2, 14: 0.0},
+        ) as bus:
+            res = calibrate_servo_homing(
+                bus,
+                servo_ids=[13, 14],
+                mode="step",
+                move_time_ms=0,
+                prompt_fn=lambda _p: next(responses),
+                out=buf,
+            )
+            self.assertTrue(res.aborted)
+            self.assertTrue(res.torque_disabled_on_exit)
+            # Servo 13's RAM offset written in step 1 must be rolled back on abort.
+            self.assertAlmostEqual(bus.state_for(13).angle_offset_deg, 1.2, places=2)
+            # All servos must have torque disabled on abort.
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+    def test_manual_homing_disables_torque_on_keyboard_interrupt(self) -> None:
+        buf = io.StringIO()
+        calls = 0
+
+        def _interrupt_prompt(_msg: str) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ""  # start step mode (moves other servos to 120° with torque ON)
+            raise KeyboardInterrupt
+
+        with MockServoBus(torque_enabled=False) as bus:
+            with self.assertRaises(KeyboardInterrupt):
+                calibrate_servo_homing(
+                    bus,
+                    servo_ids=[13, 14],
+                    mode="step",
+                    move_time_ms=0,
+                    prompt_fn=_interrupt_prompt,
+                    out=buf,
+                )
+            # finally-guard must turn OFF torque on all servos even on Ctrl+C.
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
+
+    def test_manual_homing_reset_zeros_offsets(self) -> None:
+        buf = io.StringIO()
+        with MockServoBus(
+            torque_enabled=True,
+            initial_offsets_deg={11: 3.6, 21: 13.68},
+        ) as bus:
+            res = calibrate_servo_homing(
+                bus,
+                servo_ids=[11, 21],
+                move_time_ms=0,
+                reset=True,
+                permanent=True,
+                auto_confirm=True,
+                out=buf,
+            )
+            self.assertTrue(res.saved_eeprom)
+            self.assertTrue(res.torque_disabled_on_exit)
+            self.assertAlmostEqual(bus.permanent_offset_for(11), 0.0, places=2)
+            self.assertAlmostEqual(bus.permanent_offset_for(21), 0.0, places=2)
+            self.assertTrue(all(not bus.state_for(j.servo_id).torque_enabled for j in bus.config.joints))
 
 
 if __name__ == "__main__":
