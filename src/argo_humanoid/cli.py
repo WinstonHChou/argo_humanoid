@@ -25,6 +25,7 @@ from .calibration.servos import (
     jog_servo,
     monitor_servos,
     probe_servos,
+    sweep_ankle_kinematics,
     sweep_servo_limits,
     sync_usd_servo_limits,
     verify_servos,
@@ -488,6 +489,27 @@ def _cmd_servo_test_limits(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_servo_test_ankles(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    usd_path = args.usd or cfg.usd_asset
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        result = sweep_ankle_kinematics(
+            bus,
+            leg=args.leg,
+            pitch_deg=args.pitch_deg,
+            roll_deg=args.roll_deg,
+            usd_path=usd_path,
+            margin_deg=args.margin_deg,
+            time_ms=args.time_ms,
+            hold_ms=args.hold_ms,
+            execute=args.execute,
+            auto_confirm=args.yes,
+        )
+    if result.aborted or any(e.warning for e in result.entries):
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -832,6 +854,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run sweep automatically without per-move interactive prompts",
     )
     p_stest.set_defaults(handler=_cmd_servo_test_limits)
+
+    p_sank = srv_sub.add_parser(
+        "test-ankles",
+        help="Inspect Jacobian and sweep coupled 2-DOF parallel ankles in pure pitch/roll (dry-run by default)",
+    )
+    _add_servo_hw_args(p_sank)
+    p_sank.add_argument(
+        "--leg",
+        choices=("both", "right", "left"),
+        default="both",
+        help="Which ankle(s) to test: both, right (11/12), or left (21/22)",
+    )
+    p_sank.add_argument(
+        "--pitch-deg",
+        type=float,
+        default=None,
+        help="Optional single target ankle pitch in deg (FLU +Y; negative = dorsiflexion, positive = plantarflexion)",
+    )
+    p_sank.add_argument(
+        "--roll-deg",
+        type=float,
+        default=None,
+        help="Optional single target ankle roll in deg (FLU +X)",
+    )
+    p_sank.add_argument("--usd", help="Optional override path to robot.usda (default from robot.json)")
+    p_sank.add_argument(
+        "--margin-deg",
+        type=float,
+        default=2.0,
+        help="Safety inset inside pure-pitch/roll USD ∩ HW limits in degrees (default: 2.0)",
+    )
+    p_sank.add_argument(
+        "--time-ms",
+        type=int,
+        default=1500,
+        help="Smooth synchronized move duration in ms (default: 1500)",
+    )
+    p_sank.add_argument(
+        "--hold-ms",
+        type=int,
+        default=500,
+        help="Pause at each pose in ms when using --yes auto mode (default: 500)",
+    )
+    p_sank.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually enable torque and move coupled ankle servos (dry-run by default)",
+    )
+    p_sank.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run sweep automatically without per-move interactive prompts",
+    )
+    p_sank.set_defaults(handler=_cmd_servo_test_ankles)
 
     return parser
 

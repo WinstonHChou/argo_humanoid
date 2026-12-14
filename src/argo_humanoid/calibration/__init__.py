@@ -14,6 +14,8 @@ from .imu import (
     verify_imu_calibration,
 )
 from .servos import (
+    AnkleSweepEntry,
+    AnkleSweepResult,
     ServoHomeCalibrationResult,
     ServoHomeEntry,
     ServoJogResult,
@@ -30,12 +32,15 @@ from .servos import (
     jog_servo,
     monitor_servos,
     probe_servos,
+    sweep_ankle_kinematics,
     sweep_servo_limits,
     sync_usd_servo_limits,
     verify_servos,
 )
 
 __all__ = [
+    "AnkleSweepEntry",
+    "AnkleSweepResult",
     "ImuCalibrationReport",
     "ImuVerificationResult",
     "ServoHomeCalibrationResult",
@@ -62,6 +67,7 @@ __all__ = [
     "probe_servos",
     "reset_imu_dcd",
     "run_imu_calibration",
+    "sweep_ankle_kinematics",
     "sweep_servo_limits",
     "sync_usd_servo_limits",
     "verify_imu_calibration",

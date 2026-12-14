@@ -13,16 +13,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, TextIO
 
+from ..ankle_kinematics import DEFAULT_ANKLE_KINEMATICS, AnkleKinematics
 from ..servos.types import (
     ServoBusBackend,
     ServoBusStats,
     ServoRegisterSnapshot,
 )
-from ..usd_limits import COUPLED_ANKLE_JOINTS, ServoUsdLimitPlan, plan_usd_servo_limits
+from ..usd_limits import (
+    COUPLED_ANKLE_JOINTS,
+    ServoUsdLimitPlan,
+    load_usd_joint_limits,
+    plan_usd_servo_limits,
+)
 from .imu import VerificationCheck
 
 PoseName = Literal["home", "crouch"]
 HomeMode = Literal["all", "step"]
+AnkleLeg = Literal["both", "right", "left"]
 _OFFSET_MIN_DEG = -30.0
 _OFFSET_MAX_DEG = 30.0
 _TICK_DEG = 0.24
@@ -1927,5 +1934,443 @@ def sweep_servo_limits(
             with contextlib.suppress(Exception):
                 bus.set_torque(False, online_ids)
                 print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
+
+@dataclass
+class AnkleSweepEntry:
+    """One coupled ankle pose test point and measured FK readback."""
+
+    leg: Literal["right", "left"]
+    label: str
+    low_id: int
+    high_id: int
+    target_pitch_deg: float
+    target_roll_deg: float
+    target_low_deg: float
+    target_high_deg: float
+    measured_low_deg: float | None = None
+    measured_high_deg: float | None = None
+    measured_pitch_deg: float | None = None
+    measured_roll_deg: float | None = None
+    pitch_error_deg: float | None = None
+    roll_error_deg: float | None = None
+    skipped: bool = False
+    warning: str = ""
+
+
+@dataclass
+class AnkleSweepResult:
+    """Summary returned by ``sweep_ankle_kinematics``."""
+
+    executed: bool
+    aborted: bool
+    leg: AnkleLeg
+    margin_deg: float
+    time_ms: int
+    entries: list[AnkleSweepEntry]
+    torque_disabled_on_exit: bool = False
+
+
+_ANKLE_LEG_IDS: dict[Literal["right", "left"], tuple[int, int]] = {
+    "right": (11, 12),
+    "left": (21, 22),
+}
+
+
+def sweep_ankle_kinematics(
+    bus: ServoBusBackend,
+    *,
+    leg: AnkleLeg = "both",
+    pitch_deg: float | None = None,
+    roll_deg: float | None = None,
+    usd_path: str | Path | None = "assets/usd/robot.usda",
+    kinematics: AnkleKinematics = DEFAULT_ANKLE_KINEMATICS,
+    margin_deg: float = 2.0,
+    time_ms: int = 1500,
+    hold_ms: int = 500,
+    execute: bool = False,
+    auto_confirm: bool = False,
+    prompt_fn: Callable[[str], str] = input,
+    out: TextIO = sys.stdout,
+) -> AnkleSweepResult:
+    """Preview or execute coupled 2-DOF parallel ankle motions using closed-form IK + FK.
+
+    Moves both ankle servos simultaneously (via synchronized bus move) so the parallel
+    pushrod linkage never binds, while holding all other online servos at ``120.0°`` home.
+    """
+    if margin_deg < 0.0:
+        raise ValueError(f"margin_deg must be >= 0, got {margin_deg}")
+    if time_ms < 0 or time_ms > 10_000:
+        raise ValueError(f"time_ms must be in [0, 10000], got {time_ms}")
+    if hold_ms < 0 or hold_ms > 10_000:
+        raise ValueError(f"hold_ms must be in [0, 10000], got {hold_ms}")
+
+    cfg = bus.config
+    legs: list[Literal["right", "left"]] = (
+        ["right", "left"] if leg == "both" else [leg]
+    )
+
+    usd_limits = load_usd_joint_limits(usd_path) if usd_path is not None else {}
+    snaps_by_id = {s.servo_id: s for s in bus.inspect_all()}
+    online_ids = [j.servo_id for j in cfg.joints if snaps_by_id[j.servo_id].online]
+
+    j0 = kinematics.jacobian(0.0, 0.0)
+    j0_inv = kinematics.jacobian_inverse(0.0, 0.0)
+    geom = kinematics.geometry
+
+    print(
+        f"=== Argo Parallel Ankle Kinematics Sweep ({'EXECUTE' if execute else 'DRY RUN'}) ===",
+        file=out,
+    )
+    print(
+        f"Geometry: horn={geom.low.horn_radius_mm:.1f}/{geom.high.horn_radius_mm:.1f} mm, "
+        f"pushrod={geom.low.pushrod_length_mm:.1f}/{geom.high.pushrod_length_mm:.1f} mm "
+        "(identical right/left)",
+        file=out,
+    )
+    print(
+        f"J(0,0)     [d(low,high)/d(pitch,roll)]: "
+        f"[{j0[0][0]:+.4f}, {j0[0][1]:+.4f}; {j0[1][0]:+.4f}, {j0[1][1]:+.4f}]",
+        file=out,
+    )
+    print(
+        f"J(0,0)^-1  [d(pitch,roll)/d(low,high)]: "
+        f"[{j0_inv[0][0]:+.4f}, {j0_inv[0][1]:+.4f}; {j0_inv[1][0]:+.4f}, {j0_inv[1][1]:+.4f}]",
+        file=out,
+    )
+
+    custom_pose = (pitch_deg is not None) or (roll_deg is not None)
+    entries: list[AnkleSweepEntry] = []
+    preflight_errors: list[str] = []
+
+    for cur_leg in legs:
+        low_id, high_id = _ANKLE_LEG_IDS[cur_leg]
+        j_low = cfg.joint_by_id(low_id)
+        j_high = cfg.joint_by_id(high_id)
+        snap_low = snaps_by_id[low_id]
+        snap_high = snaps_by_id[high_id]
+
+        for sid, j_spec, snap in ((low_id, j_low, snap_low), (high_id, j_high, snap_high)):
+            if not snap.online:
+                preflight_errors.append(f"Servo {sid} ({j_spec.name}) is offline")
+            elif snap.motor_mode:
+                preflight_errors.append(f"Servo {sid} ({j_spec.name}) is in continuous motor mode")
+
+        hw_low = (
+            snap_low.angle_limits_deg
+            if snap_low.online and all(math.isfinite(x) for x in snap_low.angle_limits_deg)
+            else (j_low.min_deg, j_low.max_deg)
+        )
+        hw_high = (
+            snap_high.angle_limits_deg
+            if snap_high.online and all(math.isfinite(x) for x in snap_high.angle_limits_deg)
+            else (j_high.min_deg, j_high.max_deg)
+        )
+        eff_low = (max(j_low.min_deg, hw_low[0]), min(j_low.max_deg, hw_low[1]))
+        eff_high = (max(j_high.min_deg, hw_high[0]), min(j_high.max_deg, hw_high[1]))
+
+        usd_p = usd_limits.get(f"{cur_leg}_ankle_pitch")
+        usd_r = usd_limits.get(f"{cur_leg}_ankle_roll")
+        usd_p_bounds = (usd_p.lower_deg, usd_p.upper_deg) if usd_p else (-25.0, 35.0)
+        usd_r_bounds = (usd_r.lower_deg, usd_r.upper_deg) if usd_r else (-20.0, 20.0)
+
+        ws = kinematics.workspace_limits_deg(
+            eff_low,
+            eff_high,
+            usd_pitch_limits_deg=usd_p_bounds,
+            usd_roll_limits_deg=usd_r_bounds,
+        )
+        print(
+            f"\n{cur_leg.upper()} ankle (IDs {low_id}/{high_id}): "
+            f"servo limits low=[{eff_low[0]:.1f},{eff_low[1]:.1f}]°, "
+            f"high=[{eff_high[0]:.1f},{eff_high[1]:.1f}]° -> "
+            f"safe pure pitch [{ws.pitch_min_deg:+.1f}°, {ws.pitch_max_deg:+.1f}°], "
+            f"pure roll [{ws.roll_min_deg:+.1f}°, {ws.roll_max_deg:+.1f}°]",
+            file=out,
+        )
+
+        if custom_pose:
+            tp = float(pitch_deg or 0.0)
+            tr = float(roll_deg or 0.0)
+            waypoints = [(f"custom({tp:+.1f}°, {tr:+.1f}°)", tp, tr)]
+        else:
+            p_min = min(0.0, round(ws.pitch_min_deg + margin_deg, 1))
+            p_max = max(0.0, round(ws.pitch_max_deg - margin_deg, 1))
+            r_min = min(0.0, round(ws.roll_min_deg + margin_deg, 1))
+            r_max = max(0.0, round(ws.roll_max_deg - margin_deg, 1))
+            waypoints = [
+                ("PITCH_MIN (dorsiflex)", p_min, 0.0),
+                ("PITCH_MAX (plantarflex)", p_max, 0.0),
+                ("ROLL_MIN", 0.0, r_min),
+                ("ROLL_MAX", 0.0, r_max),
+            ]
+
+        print(
+            f"{'Pose':<24s} {'Pitch':>7s} {'Roll':>7s} {'LowTgt':>8s} {'HighTgt':>8s} "
+            f"{'TransAng':>13s}  Check",
+            file=out,
+        )
+        print("-" * 78, file=out)
+
+        for label, tp, tr in waypoints:
+            ik = kinematics.try_inverse_kinematics_deg(tp, tr)
+            if ik is None:
+                preflight_errors.append(
+                    f"{cur_leg} ankle {label} ({tp:+.1f}°, {tr:+.1f}°) is outside linkage reachability"
+                )
+                print(
+                    f"{label:<24s} {tp:+6.1f}° {tr:+6.1f}° {'UNREACH':>8s} {'UNREACH':>8s} "
+                    f"{'n/a':>13s}  UNREACHABLE",
+                    file=out,
+                )
+                continue
+            low_tgt, high_tgt = round(ik[0], 2), round(ik[1], 2)
+            t_low, t_high = kinematics.transmission_angles_deg(math.radians(tp), math.radians(tr))
+            status_parts: list[str] = []
+            if not (eff_low[0] <= low_tgt <= eff_low[1]):
+                preflight_errors.append(
+                    f"{cur_leg} {label}: low ID {low_id} target {low_tgt:.1f}° outside "
+                    f"[{eff_low[0]:.1f}, {eff_low[1]:.1f}]°"
+                )
+                status_parts.append("LOW OUT OF LIMIT")
+            if not (eff_high[0] <= high_tgt <= eff_high[1]):
+                preflight_errors.append(
+                    f"{cur_leg} {label}: high ID {high_id} target {high_tgt:.1f}° outside "
+                    f"[{eff_high[0]:.1f}, {eff_high[1]:.1f}]°"
+                )
+                status_parts.append("HIGH OUT OF LIMIT")
+            if not status_parts:
+                status_parts.append("ok")
+            print(
+                f"{label:<24s} {tp:+6.1f}° {tr:+6.1f}° {low_tgt:7.1f}° {high_tgt:7.1f}° "
+                f"{t_low:5.1f}°/{t_high:5.1f}°  {'; '.join(status_parts)}",
+                file=out,
+            )
+            entries.append(
+                AnkleSweepEntry(
+                    leg=cur_leg,
+                    label=label,
+                    low_id=low_id,
+                    high_id=high_id,
+                    target_pitch_deg=tp,
+                    target_roll_deg=tr,
+                    target_low_deg=low_tgt,
+                    target_high_deg=high_tgt,
+                )
+            )
+
+    if not execute:
+        print(
+            "\nDry run only — support the robot and pass --execute to run coupled ankle motions.",
+            file=out,
+        )
+        return AnkleSweepResult(
+            executed=False,
+            aborted=False,
+            leg=leg,
+            margin_deg=margin_deg,
+            time_ms=time_ms,
+            entries=entries,
+            torque_disabled_on_exit=False,
+        )
+
+    if preflight_errors:
+        raise RuntimeError("Preflight failed:\n  - " + "\n  - ".join(preflight_errors))
+
+    torque_may_be_on = any(snaps_by_id[sid].torque_enabled for sid in online_ids)
+    torque_off_done = False
+
+    def _emergency_stop_and_release() -> None:
+        nonlocal torque_may_be_on, torque_off_done
+        with contextlib.suppress(Exception):
+            bus.broadcast_stop()
+        bus.set_torque(False, online_ids)
+        torque_may_be_on = False
+        torque_off_done = True
+        print(
+            f"Broadcast STOP sent; torque DISABLED on all {len(online_ids)} online servo(s).",
+            file=out,
+        )
+
+    def _release_all_torque(*, prompt_user: bool) -> None:
+        nonlocal torque_may_be_on, torque_off_done
+        if torque_may_be_on and prompt_user and not auto_confirm:
+            prompt_fn(
+                "\nSupport the robot — press [Enter] to turn OFF torque on all servos and exit: "
+            )
+        bus.set_torque(False, online_ids)
+        torque_may_be_on = False
+        torque_off_done = True
+        print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
+    def _command_ankle_pair(low_id: int, high_id: int, low_deg: float, high_deg: float) -> None:
+        if online_ids == cfg.servo_ids:
+            targets = list(cfg.home_angles_deg)
+            for idx_j, j in enumerate(cfg.joints):
+                if j.servo_id == low_id:
+                    targets[idx_j] = low_deg
+                elif j.servo_id == high_id:
+                    targets[idx_j] = high_deg
+            bus.move_sync_deg(targets, time_ms=time_ms, start=True)
+        else:
+            bus.move_single_deg(low_id, low_deg, time_ms=time_ms)
+            bus.move_single_deg(high_id, high_deg, time_ms=time_ms)
+        if time_ms > 0:
+            time.sleep(time_ms / 1000.0 + 0.15)
+
+    aborted = False
+    try:
+        if not auto_confirm:
+            start_resp = prompt_fn(
+                f"\nSupport the robot — press [Enter] to enable torque and move all "
+                f"{len(online_ids)} online servo(s) to home (120.0°) and begin (or 'q' to abort): "
+            ).strip().lower()
+            if start_resp == "q":
+                print("Aborted before moving.", file=out)
+                _release_all_torque(prompt_user=False)
+                return AnkleSweepResult(
+                    executed=False,
+                    aborted=True,
+                    leg=leg,
+                    margin_deg=margin_deg,
+                    time_ms=time_ms,
+                    entries=entries,
+                    torque_disabled_on_exit=True,
+                )
+
+        print(
+            f"\nMoving all {len(online_ids)} online servo(s) to home (120.0°) over {time_ms} ms...",
+            file=out,
+        )
+        _move_online_servos_to_config_home(bus, online_ids, time_ms)
+        torque_may_be_on = True
+        torque_off_done = False
+
+        for idx, entry in enumerate(entries):
+            print(
+                f"\n>>> [{idx + 1}/{len(entries)}] {entry.leg.upper()} {entry.label}: "
+                f"pitch={entry.target_pitch_deg:+.1f}°, roll={entry.target_roll_deg:+.1f}° "
+                f"-> ID {entry.low_id}={entry.target_low_deg:.1f}°, "
+                f"ID {entry.high_id}={entry.target_high_deg:.1f}°",
+                file=out,
+            )
+            if not auto_confirm:
+                resp = prompt_fn(
+                    "  [Enter]=move coupled ankle to target, 's'=skip, 'q'=stop & exit: "
+                ).strip().lower()
+                if resp == "q":
+                    aborted = True
+                    _emergency_stop_and_release()
+                    break
+                if resp == "s":
+                    entry.skipped = True
+                    continue
+
+            _command_ankle_pair(entry.low_id, entry.high_id, entry.target_low_deg, entry.target_high_deg)
+            s_low = _read_single_telemetry(bus, entry.low_id)
+            s_high = _read_single_telemetry(bus, entry.high_id)
+            m_low = float(s_low.angle_deg) if s_low.valid else math.nan
+            m_high = float(s_high.angle_deg) if s_high.valid else math.nan
+            entry.measured_low_deg = m_low
+            entry.measured_high_deg = m_high
+
+            if math.isfinite(m_low) and math.isfinite(m_high):
+                try:
+                    m_pitch, m_roll = kinematics.forward_kinematics_deg(
+                        m_low,
+                        m_high,
+                        initial_guess_deg=(entry.target_pitch_deg, entry.target_roll_deg),
+                    )
+                    entry.measured_pitch_deg = m_pitch
+                    entry.measured_roll_deg = m_roll
+                    entry.pitch_error_deg = m_pitch - entry.target_pitch_deg
+                    entry.roll_error_deg = m_roll - entry.target_roll_deg
+                except ValueError as exc:
+                    entry.warning = f"FK error: {exc}"
+            else:
+                entry.warning = "telemetry unreadable"
+
+            if (
+                entry.pitch_error_deg is not None
+                and entry.roll_error_deg is not None
+                and (
+                    abs(entry.pitch_error_deg) > _LIMIT_TRACKING_WARN_DEG
+                    or abs(entry.roll_error_deg) > _LIMIT_TRACKING_WARN_DEG
+                )
+            ):
+                entry.warning = (
+                    f"tracking err pitch={entry.pitch_error_deg:+.1f}°, "
+                    f"roll={entry.roll_error_deg:+.1f}°"
+                )
+
+            p_s = f"{entry.measured_pitch_deg:+6.1f}°" if entry.measured_pitch_deg is not None else "   n/a "
+            r_s = f"{entry.measured_roll_deg:+6.1f}°" if entry.measured_roll_deg is not None else "   n/a "
+            vin_min = min(v for v in (s_low.vin_mv, s_high.vin_mv) if v > 0) if (s_low.vin_mv > 0 or s_high.vin_mv > 0) else 0
+            temp_max = max(s_low.temp_c, s_high.temp_c)
+            vin_s = f"{vin_min / 1000.0:.2f}V" if vin_min > 0 else "N/A"
+            print(
+                f"  Measured: low={_fmt_angle(m_low)}°, high={_fmt_angle(m_high)}° "
+                f"=> FK pitch={p_s}, roll={r_s} (Vin={vin_s}, Temp={temp_max}°C)",
+                file=out,
+            )
+            if entry.warning:
+                print(f"  WARNING: {entry.warning}", file=out)
+
+            if auto_confirm:
+                if hold_ms > 0:
+                    time.sleep(hold_ms / 1000.0)
+            else:
+                back = prompt_fn(
+                    f"  [Enter]=return {entry.leg.upper()} ankle to HOME (0°, 0°), 'q'=stop & exit: "
+                ).strip().lower()
+                if back == "q":
+                    aborted = True
+                    _emergency_stop_and_release()
+                    break
+
+            j_lo = cfg.joint_by_id(entry.low_id)
+            j_hi = cfg.joint_by_id(entry.high_id)
+            _command_ankle_pair(entry.low_id, entry.high_id, j_lo.home_deg, j_hi.home_deg)
+            print(f"  Returned {entry.leg.upper()} ankle to HOME (0.0°, 0.0°).", file=out)
+
+        # Print summary
+        print(
+            f"\n{'Leg':<6s} {'Pose':<24s} {'Tgt(P,R)':>15s} {'MeasFK(P,R)':>15s}  Status",
+            file=out,
+        )
+        print("-" * 74, file=out)
+        for e in entries:
+            tgt_s = f"({e.target_pitch_deg:+5.1f},{e.target_roll_deg:+5.1f})"
+            if e.measured_pitch_deg is not None and e.measured_roll_deg is not None:
+                meas_s = f"({e.measured_pitch_deg:+5.1f},{e.measured_roll_deg:+5.1f})"
+            else:
+                meas_s = "     n/a       "
+            status = "skipped" if e.skipped else (e.warning or "ok")
+            print(f"{e.leg:<6s} {e.label:<24s} {tgt_s:>15s} {meas_s:>15s}  {status}", file=out)
+
+        if not aborted:
+            _release_all_torque(prompt_user=torque_may_be_on)
+
+        return AnkleSweepResult(
+            executed=True,
+            aborted=aborted,
+            leg=leg,
+            margin_deg=margin_deg,
+            time_ms=time_ms,
+            entries=entries,
+            torque_disabled_on_exit=True,
+        )
+    except KeyboardInterrupt:
+        print("\nInterrupted — sending emergency STOP and disabling torque.", file=out)
+        _emergency_stop_and_release()
+        raise
+    finally:
+        if not torque_off_done:
+            with contextlib.suppress(Exception):
+                bus.broadcast_stop()
+            with contextlib.suppress(Exception):
+                bus.set_torque(False, online_ids)
+                print(f"Torque DISABLED on all {len(online_ids)} online servo(s).", file=out)
+
 
 

@@ -188,6 +188,11 @@ uv run argo-setup servo limits --from-usd --execute --save-config
 uv run argo-setup servo test-limits                      # preview sweep targets (2° safety margin)
 uv run argo-setup servo test-limits --execute            # interactive step-through: home -> min -> home -> max -> home
 uv run argo-setup servo test-limits --ids 13 23 --margin-deg 0 --execute
+
+# 8. Test coupled 2-DOF parallel ankles using exact CAD IK/FK & Jacobian (both servos move synchronously)
+uv run argo-setup servo test-ankles                      # print Jacobian, workspace bounds, and sweep plan (dry run)
+uv run argo-setup servo test-ankles --execute            # interactive pure-pitch & pure-roll sweep
+uv run argo-setup servo test-ankles --leg right --pitch-deg -15 --roll-deg 0 --execute
 ```
 
 ---

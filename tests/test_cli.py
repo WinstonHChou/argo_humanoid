@@ -141,6 +141,15 @@ class TestCli(unittest.TestCase):
             ]),
             0,
         )
+        self.assertEqual(main(["servo", "test-ankles", "--mock"]), 0)
+        self.assertEqual(
+            main([
+                "servo", "test-ankles", "--mock", "--leg", "right",
+                "--pitch-deg", "-15", "--roll-deg", "0",
+                "--time-ms", "0", "--hold-ms", "0", "--execute", "--yes",
+            ]),
+            0,
+        )
 
 
 if __name__ == "__main__":
