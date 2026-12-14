@@ -19,6 +19,7 @@ from ..math_utils import (
     Vec3,
     body_from_sensor_to_frs_orientation,
     frs_orientation_to_body_from_sensor,
+    projected_gravity,
     quat_normalize,
     quat_to_euler_deg,
     quats_equivalent,
@@ -659,6 +660,36 @@ def verify_imu_calibration(
     )
 
 
+def _tilt_deg_from_quat(q_wxyz: QuatWxyz) -> float:
+    pg = projected_gravity(q_wxyz)
+    gz = max(-1.0, min(1.0, -float(pg[2])))
+    return math.degrees(math.acos(gz))
+
+
+def _wait_fresh_orientation(
+    imu: ImuBackend,
+    mode: ImuMode,
+    *,
+    min_fresh: int = 5,
+    timeout_s: float = 2.0,
+) -> ImuSnapshot:
+    """Service the IMU until at least ``min_fresh`` distinct orientation samples arrive."""
+    seen = 0
+    last_key: tuple[int, int] | None = None
+    last_snap = imu.snapshot(mode)
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    while seen < min_fresh and time.monotonic() < deadline:
+        imu.service(timeout_ms=20)
+        snap = imu.snapshot(mode)
+        last_snap = snap
+        if snap.orientation is not None:
+            key = (snap.orientation.sequence, snap.orientation.host_timestamp_ns)
+            if key != last_key:
+                last_key = key
+                seen += 1
+    return last_snap
+
+
 def apply_imu_tare(
     imu: ImuBackend,
     *,
@@ -670,17 +701,68 @@ def apply_imu_tare(
     clear: bool = False,
     out: TextIO = sys.stdout,
 ) -> None:
-    """Zero the BNO085 reference pose (tare) or clear an existing tare."""
+    """Zero the BNO085 reference pose (tare) or clear an existing tare.
+
+    Per CEVA SH-2 Reference Manual §6.4.4.1, the basis rotation vector MUST be
+    actively streaming before ``sh2_setTareNow`` is issued; otherwise the hub has
+    no live orientation sample to tare against.
+    """
     if clear:
         imu.clear_tare()
+        imu.service(timeout_ms=20)
         print("Cleared BNO085 tare.", file=out)
         return
 
+    mode: ImuMode = "6dof" if basis == "game_rotation_vector" else "9dof"
+    frs_before = imu.get_sensor_orientation() if persist else None
+
+    # 1. Enable the basis rotation vector stream and wait for settled samples
+    imu.enable_runtime_streams(mode, interval_us=20_000)
+    before_snap = _wait_fresh_orientation(imu, mode, min_fresh=5, timeout_s=2.0)
+    if before_snap.orientation is None:
+        raise RuntimeError(
+            f"Timed out waiting for {basis} orientation samples before taring."
+        )
+    rb, pb, yb = quat_to_euler_deg(before_snap.orientation.quaternion)
+    tb = _tilt_deg_from_quat(before_snap.orientation.quaternion)
+    print(
+        f"Before tare: rpy=({rb:+6.2f}, {pb:+6.2f}, {yb:+6.2f})°  tilt={tb:.2f}°",
+        file=out,
+    )
+
+    # 2. Apply tare while stream is active, then verify live orientation updated
     imu.set_tare_now(x=x, y=y, z=z, basis=basis)
+    after_snap = _wait_fresh_orientation(imu, mode, min_fresh=5, timeout_s=1.5)
     print(f"Applied tare (axes=({x}, {y}, {z}), basis={basis}).", file=out)
+    if after_snap.orientation is not None:
+        ra, pa, ya = quat_to_euler_deg(after_snap.orientation.quaternion)
+        ta = _tilt_deg_from_quat(after_snap.orientation.quaternion)
+        print(
+            f"After tare : rpy=({ra:+6.2f}, {pa:+6.2f}, {ya:+6.2f})°  tilt={ta:.2f}°",
+            file=out,
+        )
+
+    # 3. Persist tare to flash (FRS 0x2D3E) and service so flash commit completes
     if persist:
         imu.persist_tare()
+        _wait_fresh_orientation(imu, mode, min_fresh=5, timeout_s=0.5)
+        frs_after = imu.get_sensor_orientation()
         print("Persisted tare to BNO085 flash.", file=out)
+        if frs_after is not None:
+            body_after = frs_orientation_to_body_from_sensor(frs_after)
+            rf, pf, yf = quat_to_euler_deg(body_after)
+            changed = frs_before is None or not quats_equivalent(frs_before, frs_after, tol=1e-4)
+            status = "updated" if changed else "UNCHANGED"
+            print(
+                f"FRS 0x2D3E ({status}): Body<-Sensor rpy=({rf:+.2f}, {pf:+.2f}, {yf:+.2f})°",
+                file=out,
+            )
+            if not changed and not (x and y and z):
+                print(
+                    "Note: BNO085 Persist Tare may ignore partial-axis tares on some firmware. "
+                    "If tilt did not persist after reopen, retry with `--axes xyz --persist`.",
+                    file=out,
+                )
 
 
 def configure_imu_mounting(

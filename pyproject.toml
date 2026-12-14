@@ -28,6 +28,7 @@ hardware = [
 ]
 rl = [
     "numpy>=2",
+    "onnxruntime>=1.18",
 ]
 
 [dependency-groups]

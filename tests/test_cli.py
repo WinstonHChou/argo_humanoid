@@ -215,6 +215,21 @@ class TestCli(unittest.TestCase):
             )
             self.assertTrue(bchk_act.exists())
 
+            self.assertEqual(main(["robot", "run-policy", "--mock", "--zero-policy"]), 0)
+            ep_log = Path(td) / "ep.jsonl"
+            self.assertEqual(
+                main([
+                    "robot", "run-policy", "--mock", "--zero-policy",
+                    "--vx", "0.15", "--duration", "0.08",
+                    "--standup-ms", "0", "--settle-s", "0",
+                    "--stand-hold-s", "0", "--cmd-ramp-s", "0.02",
+                    "--log-jsonl", str(ep_log),
+                    "--execute", "--yes",
+                ]),
+                0,
+            )
+            self.assertTrue(ep_log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

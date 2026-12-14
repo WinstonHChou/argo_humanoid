@@ -286,6 +286,50 @@ class TestArgoRobotInterface(unittest.TestCase):
                 robot.read_observation(check_safety=True)
             self.assertGreaterEqual(servos.stop_calls, 1)
 
+    def test_single_servo_drop_does_not_spike_raw_dq_dt(self) -> None:
+        cfg = RobotConfig()
+
+        class DropOnceKneeServos(MockServoBus):
+            def __init__(self, scfg) -> None:
+                super().__init__(scfg, torque_enabled=True)
+                self.drop_knee = False
+
+            def read_angles_deg(self, *, poll_hardware: bool = True) -> list[float]:
+                vals = super().read_angles_deg(poll_hardware=poll_hardware)
+                if self.drop_knee:
+                    # Bus index 2 is ID 13 (right_knee_pitch)
+                    vals[2] = math.nan
+                return vals
+
+        servos = DropOnceKneeServos(cfg.servos)
+        with ArgoRobotInterface(
+            cfg,
+            imu=MockImu(cfg.imu, step_sleep=False),
+            servos=servos,
+            vel_filter_alpha=1.0,
+            use_imu_thread=False,
+            safety=SafetyConfig(max_step_rad=None, max_consecutive_servo_drops=3),
+        ) as robot:
+            # Constant ramp of +0.5 rad/s: 0.0 -> 0.015 (dropped) -> 0.030 (fresh)
+            robot.send_joint_targets_rad({"right_knee_pitch": 0.0}, time_ms=0, apply_slew_limit=False)
+            robot.read_observation()
+
+            time.sleep(0.03)
+            robot.send_joint_targets_rad({"right_knee_pitch": 0.015}, time_ms=0, apply_slew_limit=False)
+            servos.drop_knee = True
+            obs_dropped = robot.read_observation()
+            # Held velocity during drop (0.0 from initial tick), no NaN
+            self.assertAlmostEqual(obs_dropped.joint_vel_dict()["right_knee_pitch"], 0.0, places=5)
+
+            time.sleep(0.03)
+            robot.send_joint_targets_rad({"right_knee_pitch": 0.030}, time_ms=0, apply_slew_limit=False)
+            servos.drop_knee = False
+            obs_recovered = robot.read_observation()
+            vel_rec = obs_recovered.joint_vel_dict()["right_knee_pitch"]
+            # True average velocity over ~0.06s is ~0.5 rad/s (not ~1.0 rad/s 2x spike!)
+            self.assertGreater(vel_rec, 0.30)
+            self.assertLess(vel_rec, 0.65)
+
 
 if __name__ == "__main__":
     unittest.main()

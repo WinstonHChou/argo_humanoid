@@ -44,7 +44,16 @@ from .math_utils import (
     resolve_mounting_preset,
     sensor_axes_to_body_quat,
 )
-from .rl import USD_JOINT_ORDER, ArgoRobotInterface, SafetyConfig
+from .rl import (
+    USD_JOINT_ORDER,
+    ArgoRobotInterface,
+    OnnxPolicy,
+    PolicyContract,
+    PolicyRunnerConfig,
+    SafetyConfig,
+    ZeroActionPolicy,
+    run_policy,
+)
 from .servos import create_servo_bus
 
 
@@ -869,6 +878,89 @@ def _cmd_robot_bench_check(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 130 if res.aborted else 0
 
 
+def _cmd_robot_run_policy(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+
+    if args.policy:
+        contract = PolicyContract.load(args.policy)
+    elif args.zero_policy:
+        contract = PolicyContract.default_sim2real_30hz()
+    else:
+        default_candidates = (
+            Path("policies/argo_sim2real_30hz.json"),
+            Path("externals/argo_humanoid_rl/outputs/exported/argo_sim2real_30hz.json"),
+        )
+        found = next((p for p in default_candidates if p.exists()), None)
+        if found is None:
+            raise FileNotFoundError(
+                "No policy JSON/ONNX specified and none found at policies/argo_sim2real_30hz.json "
+                "or externals/argo_humanoid_rl/outputs/exported/argo_sim2real_30hz.json. "
+                "Pass --policy <path-to-json-or-onnx> or --zero-policy."
+            )
+        contract = PolicyContract.load(found)
+
+    if args.zero_policy:
+        policy = ZeroActionPolicy(action_dim=contract.action_dim)
+    else:
+        if contract.onnx_path is None:
+            raise ValueError(
+                f"Policy contract {contract.metadata_path} does not specify an onnx_file."
+            )
+        policy = OnnxPolicy(
+            contract.onnx_path,
+            expected_obs_dim=contract.obs_dim,
+            expected_action_dim=contract.action_dim,
+        )
+
+    rcfg = PolicyRunnerConfig(
+        target_cmd=(float(args.vx), float(args.vy), float(args.wz)),
+        duration_s=float(args.duration) if args.duration is not None else None,
+        standup_ms=int(args.standup_ms),
+        settle_s=float(args.settle_s),
+        stand_hold_s=float(args.stand_hold_s),
+        cmd_ramp_s=float(args.cmd_ramp_s),
+        action_clip=None if args.no_action_clip else float(args.action_clip),
+        command_time_ms=int(args.command_time_ms),
+        tilt_warn_deg=float(args.tilt_warn_deg),
+        allow_out_of_range_cmd=bool(args.allow_out_of_range_cmd),
+        verify_zero_obs=not args.skip_verify,
+        log_jsonl=Path(args.log_jsonl) if args.log_jsonl else None,
+    )
+
+    safety = SafetyConfig(
+        max_tilt_deg=float(args.max_tilt_deg),
+        max_step_rad=None if args.max_step_rad <= 0.0 else float(args.max_step_rad),
+        disable_torque_on_exit=bool(args.execute and not args.keep_torque),
+    )
+
+    try:
+        with ArgoRobotInterface(
+            eff_cfg,
+            mock=args.mock,
+            simulate_servos=args.simulate,
+            joint_names=contract.joint_names,
+            safety=safety,
+            vel_filter_alpha=float(args.vel_alpha),
+            imu_hz=args.imu_hz,
+        ) as robot:
+            summary = run_policy(
+                robot,
+                contract,
+                policy,
+                rcfg,
+                execute=args.execute,
+                yes=args.yes,
+            )
+    finally:
+        policy.close()
+
+    if summary.safety_tripped:
+        return 1
+    if summary.aborted:
+        return 130
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -1444,6 +1536,113 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable torque and hold target pose to measure loaded sag, stiffness, and voltage droop",
     )
     p_rbchk.set_defaults(handler=_cmd_robot_bench_check)
+
+    p_rpol = rob_sub.add_parser(
+        "run-policy",
+        help="Preview or run a standalone 30 Hz ONNX RL locomotion policy (dry-run by default)",
+    )
+    _add_robot_hw_args(p_rpol)
+    p_rpol.add_argument(
+        "--policy",
+        help=(
+            "Path to exported policy .json contract or .onnx model "
+            "(default: policies/argo_sim2real_30hz.json or externals/argo_humanoid_rl/outputs/exported/argo_sim2real_30hz.json)"
+        ),
+    )
+    p_rpol.add_argument(
+        "--zero-policy",
+        action="store_true",
+        help="Run a zero-action policy (holds default_joint_pos through the 30 Hz loop without ONNX)",
+    )
+    p_rpol.add_argument("--vx", type=float, default=0.0, help="Target forward velocity command in m/s (default: 0.0)")
+    p_rpol.add_argument("--vy", type=float, default=0.0, help="Target lateral velocity command in m/s (default: 0.0)")
+    p_rpol.add_argument("--wz", type=float, default=0.0, help="Target yaw rate command in rad/s (default: 0.0)")
+    p_rpol.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Optional active loop duration in seconds (default: run until Ctrl+C)",
+    )
+    p_rpol.add_argument(
+        "--standup-ms",
+        type=int,
+        default=1500,
+        help="Smooth move duration to default_joint_pos before starting loop in ms (default: 1500)",
+    )
+    p_rpol.add_argument(
+        "--settle-s",
+        type=float,
+        default=1.0,
+        help="Settle wait at default_joint_pos before launching policy in s (default: 1.0)",
+    )
+    p_rpol.add_argument(
+        "--stand-hold-s",
+        type=float,
+        default=1.0,
+        help="Hold cmd=(0,0,0) at the start of the active policy loop before ramping in s (default: 1.0)",
+    )
+    p_rpol.add_argument(
+        "--cmd-ramp-s",
+        type=float,
+        default=1.0,
+        help="Linear ramp duration from cmd=(0,0,0) to target (vx,vy,wz) in s (default: 1.0)",
+    )
+    p_rpol.add_argument(
+        "--max-tilt-deg",
+        type=float,
+        default=35.0,
+        help="Emergency-stop body tilt threshold in degrees (default: 35.0)",
+    )
+    p_rpol.add_argument(
+        "--tilt-warn-deg",
+        type=float,
+        default=2.5,
+        help="Pre-launch upright tilt warning threshold in degrees (default: 2.5)",
+    )
+    p_rpol.add_argument(
+        "--max-step-rad",
+        type=float,
+        default=0.35,
+        help="Per-step joint target slew clamp in radians (0 disables; default: 0.35)",
+    )
+    p_rpol.add_argument(
+        "--action-clip",
+        type=float,
+        default=4.0,
+        help="Hardware safety clamp on raw policy action outputs (default: 4.0)",
+    )
+    p_rpol.add_argument("--no-action-clip", action="store_true", help="Disable raw policy action safety clamp")
+    p_rpol.add_argument(
+        "--vel-alpha",
+        type=float,
+        default=1.0,
+        help="Joint velocity EMA alpha (default: 1.0 = raw 30 Hz dq/dt matching sim2real training)",
+    )
+    p_rpol.add_argument(
+        "--command-time-ms",
+        type=int,
+        default=0,
+        help="Hiwonder servo move time_ms during 30 Hz policy loop (default: 0 = max speed matching SysID)",
+    )
+    p_rpol.add_argument(
+        "--allow-out-of-range-cmd",
+        action="store_true",
+        help="Do not clamp (vx, vy, wz) to contract hardware_limits.command_ranges",
+    )
+    p_rpol.add_argument("--skip-verify", action="store_true", help="Skip ONNX zero-obs parity check")
+    p_rpol.add_argument("--log-jsonl", help="Optional path to record per-step JSONL telemetry")
+    p_rpol.add_argument(
+        "--keep-torque",
+        action="store_true",
+        help="Keep torque ON after clean --duration exit (Ctrl+C or safety trips still E-stop)",
+    )
+    p_rpol.add_argument("--yes", action="store_true", help="Skip pre-launch confirmation prompt")
+    p_rpol.add_argument(
+        "--execute",
+        action="store_true",
+        help="Enable torque, stand up to default_joint_pos, and run the 30 Hz policy loop (dry-run by default)",
+    )
+    p_rpol.set_defaults(handler=_cmd_robot_run_policy)
 
     return parser
 

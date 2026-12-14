@@ -1,0 +1,140 @@
+{
+  "task": "ArgoHumanoidRl-Locomotion-Argo-Sim2Real",
+  "source_checkpoint": "/home/w3chou/projects/isaac_ws/argo_humanoid/externals/argo_humanoid_rl/logs/rsl_rl/argo_locomotion_sim2real/2026-12-13_22-01-37_bench_30hz/model_799.pt",
+  "iteration": 799,
+  "onnx_file": "argo_sim2real_30hz.onnx",
+  "torchscript_file": "argo_sim2real_30hz.jit.pt",
+  "control_hz": 30.0,
+  "dt": 0.03333333333333333,
+  "obs_dim": 39,
+  "action_dim": 10,
+  "obs_normalized_in_graph": true,
+  "action_scale": 0.25,
+  "action_formula": "q_target[i] = default_joint_pos[i] + action_scale * actions[i]",
+  "joint_names": [
+    "left_hip_pitch",
+    "left_hip_roll",
+    "left_knee_pitch",
+    "left_ankle_pitch",
+    "left_ankle_roll",
+    "right_hip_pitch",
+    "right_hip_roll",
+    "right_knee_pitch",
+    "right_ankle_pitch",
+    "right_ankle_roll"
+  ],
+  "default_joint_pos": {
+    "left_hip_pitch": -0.2,
+    "left_hip_roll": 0.0,
+    "left_knee_pitch": 0.4,
+    "left_ankle_pitch": -0.2,
+    "left_ankle_roll": 0.0,
+    "right_hip_pitch": -0.2,
+    "right_hip_roll": 0.0,
+    "right_knee_pitch": 0.4,
+    "right_ankle_pitch": -0.2,
+    "right_ankle_roll": 0.0
+  },
+  "default_joint_pos_list": [
+    -0.2,
+    0.0,
+    0.4,
+    -0.2,
+    0.0,
+    -0.2,
+    0.0,
+    0.4,
+    -0.2,
+    0.0
+  ],
+  "obs_layout": [
+    {
+      "name": "base_ang_vel",
+      "slice": [
+        0,
+        3
+      ],
+      "units": "rad/s",
+      "frame": "torso body frame (+X fwd, +Y left, +Z up)"
+    },
+    {
+      "name": "projected_gravity",
+      "slice": [
+        3,
+        6
+      ],
+      "units": "unit vector",
+      "frame": "torso body frame (upright = [0, 0, -1])"
+    },
+    {
+      "name": "velocity_commands",
+      "slice": [
+        6,
+        9
+      ],
+      "units": "[vx(m/s), vy(m/s), wz(rad/s)]",
+      "frame": "base frame"
+    },
+    {
+      "name": "joint_pos_rel",
+      "slice": [
+        9,
+        19
+      ],
+      "units": "rad",
+      "formula": "q_meas - default_joint_pos (canonical joint_names order)"
+    },
+    {
+      "name": "joint_vel",
+      "slice": [
+        19,
+        29
+      ],
+      "units": "rad/s",
+      "formula": "raw dq/dt at control_hz (vel_filter_alpha=1.0)"
+    },
+    {
+      "name": "last_action",
+      "slice": [
+        29,
+        39
+      ],
+      "units": "raw policy output from previous control step (zeros on step 0)"
+    }
+  ],
+  "hardware_limits": {
+    "direct_drive_vel_rad_s": 2.66,
+    "ankle_vel_rad_s": 1.89,
+    "stall_torque_nm": 3.43,
+    "command_ranges": {
+      "lin_vel_x": [
+        -0.2,
+        0.3
+      ],
+      "lin_vel_y": [
+        -0.15,
+        0.15
+      ],
+      "ang_vel_z": [
+        -0.35,
+        0.35
+      ]
+    }
+  },
+  "verification": {
+    "onnx_checker_passed": true,
+    "torchscript_max_abs_err": 0.0,
+    "test_zero_obs_action": [
+      -1.880072,
+      0.78413,
+      0.735238,
+      -1.564263,
+      -1.356894,
+      0.379159,
+      -0.399528,
+      0.096843,
+      0.100789,
+      0.42407
+    ]
+  }
+}

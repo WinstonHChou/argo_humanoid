@@ -194,6 +194,23 @@ class ArgoRobotInterface:
                     j,
                     DIRECT_DRIVE_USD_SIGN[j.urdf_joint],
                 )
+        joint_servo_indices: list[tuple[int, ...]] = []
+        for usd_name in self._joint_names:
+            if usd_name in self._direct_spec_by_usd:
+                joint_servo_indices.append((self._direct_spec_by_usd[usd_name][0],))
+            elif usd_name.startswith("right_ankle_"):
+                lo_id, hi_id = _ANKLE_PAIR_IDS["right"]
+                joint_servo_indices.append(
+                    (self._bus_index_by_id[lo_id], self._bus_index_by_id[hi_id])
+                )
+            elif usd_name.startswith("left_ankle_"):
+                lo_id, hi_id = _ANKLE_PAIR_IDS["left"]
+                joint_servo_indices.append(
+                    (self._bus_index_by_id[lo_id], self._bus_index_by_id[hi_id])
+                )
+            else:
+                joint_servo_indices.append(())
+        self._joint_servo_indices: tuple[tuple[int, ...], ...] = tuple(joint_servo_indices)
 
         # Load USD limits (used to tighten direct-drive & ankle targets safely)
         self._usd_limits_rad: dict[str, tuple[float, float]] = {}
@@ -211,8 +228,8 @@ class ArgoRobotInterface:
 
         # Runtime state
         self._open = False
-        self._prev_obs_ts_ns: int | None = None
-        self._prev_joint_pos_rad: tuple[float, ...] | None = None
+        self._prev_joint_ts_ns: list[int | None] = [None] * len(joint_tuple)
+        self._prev_joint_pos_rad: list[float | None] = [None] * len(joint_tuple)
         self._filtered_vel_rad_s: tuple[float, ...] = (0.0,) * len(joint_tuple)
         self._ankle_fk_guess_rad: dict[str, tuple[float, float]] = {
             "right": (0.0, 0.0),
@@ -328,8 +345,8 @@ class ArgoRobotInterface:
         if self._open:
             return
         self._estop_active = False
-        self._prev_obs_ts_ns = None
-        self._prev_joint_pos_rad = None
+        self._prev_joint_ts_ns = [None] * len(self._joint_names)
+        self._prev_joint_pos_rad = [None] * len(self._joint_names)
         self._filtered_vel_rad_s = (0.0,) * len(self._joint_names)
         self._ankle_fk_guess_rad = {"right": (0.0, 0.0), "left": (0.0, 0.0)}
         self._last_commanded_rad = None
@@ -701,6 +718,7 @@ class ArgoRobotInterface:
         # 1. Poll all 10 servo angles; hold last valid reading on transient single-packet drops
         raw_angles = self._servos.read_angles_deg(poll_hardware=True)
         effective_angles: list[float] = []
+        servo_fresh: list[bool] = []
         dropped_excess: list[tuple[int, int]] = []
         for idx, raw_val in enumerate(raw_angles):
             ang = float(raw_val)
@@ -708,10 +726,12 @@ class ArgoRobotInterface:
                 self._last_valid_raw_deg[idx] = ang
                 self._consecutive_servo_drops[idx] = 0
                 effective_angles.append(ang)
+                servo_fresh.append(True)
             else:
                 self._consecutive_servo_drops[idx] += 1
                 self._total_servo_read_drops += 1
                 effective_angles.append(self._last_valid_raw_deg[idx])
+                servo_fresh.append(False)
                 if (
                     self._safety.max_consecutive_servo_drops > 0
                     and self._consecutive_servo_drops[idx] > self._safety.max_consecutive_servo_drops
@@ -738,28 +758,39 @@ class ArgoRobotInterface:
             imu_snap = self._imu.snapshot(self._config.imu.mode)
         t2 = time.perf_counter()
 
-        # 3. Direct-drive mapping + warm-started ankle FK
+        # 3. Direct-drive mapping + warm-started ankle FK + drop-safe per-joint dq/dt
         joint_pos_rad = self.servo_deg_to_usd_rad(effective_angles)
         now_ns = time.monotonic_ns()
-        if self._prev_obs_ts_ns is not None and self._prev_joint_pos_rad is not None:
-            dt_s = (now_ns - self._prev_obs_ts_ns) * 1e-9
-            if 1e-6 < dt_s <= self._safety.max_vel_dt_s:
-                alpha = self._vel_alpha
-                new_vel: list[float] = []
-                for cur_p, prev_p, prev_v in zip(
-                    joint_pos_rad, self._prev_joint_pos_rad, self._filtered_vel_rad_s, strict=True
-                ):
-                    if math.isfinite(cur_p) and math.isfinite(prev_p):
+        alpha = self._vel_alpha
+        max_vel_dt_s = self._safety.max_vel_dt_s
+        new_vel: list[float] = []
+        for i, cur_p in enumerate(joint_pos_rad):
+            prev_ts = self._prev_joint_ts_ns[i]
+            prev_p = self._prev_joint_pos_rad[i]
+            prev_v = self._filtered_vel_rad_s[i]
+            is_fresh = all(servo_fresh[b_idx] for b_idx in self._joint_servo_indices[i])
+            if is_fresh and math.isfinite(cur_p):
+                if prev_ts is not None and prev_p is not None and math.isfinite(prev_p):
+                    dt_s = (now_ns - prev_ts) * 1e-9
+                    if 1e-6 < dt_s <= max_vel_dt_s:
                         raw_v = (cur_p - prev_p) / dt_s
                         new_vel.append(alpha * raw_v + (1.0 - alpha) * prev_v)
-                    else:
+                    elif dt_s > max_vel_dt_s:
                         new_vel.append(0.0)
-                self._filtered_vel_rad_s = tuple(new_vel)
-            elif dt_s > self._safety.max_vel_dt_s:
-                self._filtered_vel_rad_s = (0.0,) * len(self._joint_names)
-
-        self._prev_obs_ts_ns = now_ns
-        self._prev_joint_pos_rad = joint_pos_rad
+                    else:
+                        new_vel.append(prev_v)
+                else:
+                    new_vel.append(0.0)
+                self._prev_joint_ts_ns[i] = now_ns
+                self._prev_joint_pos_rad[i] = cur_p
+            else:
+                # Hold last velocity on a transient dropped packet without overwriting
+                # _prev_joint_ts_ns so recovery divides by the true elapsed interval.
+                if prev_ts is not None and (now_ns - prev_ts) * 1e-9 > max_vel_dt_s:
+                    new_vel.append(0.0)
+                else:
+                    new_vel.append(prev_v)
+        self._filtered_vel_rad_s = tuple(new_vel)
         t3 = time.perf_counter()
 
         obs = PhysicalObservation.from_imu_snapshot(
