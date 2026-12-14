@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -36,9 +38,11 @@ from .math_utils import (
     ARGO_IMU_AXES,
     MOUNTING_PRESETS,
     euler_deg_to_quat,
+    quat_to_euler_deg,
     resolve_mounting_preset,
     sensor_axes_to_body_quat,
 )
+from .rl import USD_JOINT_ORDER, ArgoRobotInterface, SafetyConfig
 from .servos import create_servo_bus
 
 
@@ -510,6 +514,247 @@ def _cmd_servo_test_ankles(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_robot_hw_args(parser: argparse.ArgumentParser) -> None:
+    grp = parser.add_argument_group("Robot hardware overrides (defaults from robot.json)")
+    grp.add_argument("--device", help="Servo serial device path (default from config: /dev/ttyACM0)")
+    grp.add_argument("--baudrate", type=int, help="Servo serial baud rate (default: 115200)")
+    grp.add_argument("--i2c", dest="device_path", help="IMU I2C device path (default: /dev/i2c-7)")
+    grp.add_argument("--imu-hz", type=float, default=None, help="IMU stream rate in Hz (default from config)")
+    grp.add_argument(
+        "--simulate",
+        action="store_true",
+        help="Use hiwonder_bus C++ simulator for servos (IMU still uses hardware unless --mock)",
+    )
+    grp.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use pure-Python mock IMU + mock servo bus (no hardware required)",
+    )
+
+
+def _apply_robot_overrides(cfg: RobotConfig, args: argparse.Namespace) -> RobotConfig:
+    imu_cfg = ImuConfig(
+        transport=cfg.imu.transport,
+        device_path=args.device_path if args.device_path is not None else cfg.imu.device_path,
+        address=cfg.imu.address,
+        gpio_chip_path=cfg.imu.gpio_chip_path,
+        hintn_line_offset=cfg.imu.hintn_line_offset,
+        nrst_line_offset=cfg.imu.nrst_line_offset,
+        reset_open_drain=cfg.imu.reset_open_drain,
+        advert_timeout_ms=cfg.imu.advert_timeout_ms,
+        mode=cfg.imu.mode,
+        calibration_hz=cfg.imu.calibration_hz,
+        stream_hz=args.imu_hz if args.imu_hz is not None else cfg.imu.stream_hz,
+        service_timeout_ms=cfg.imu.service_timeout_ms,
+        mounting_position_m=cfg.imu.mounting_position_m,
+        sensor_axes_in_body=cfg.imu.sensor_axes_in_body,
+        mounting_quat_wxyz=cfg.imu.mounting_quat_wxyz,
+    )
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    return RobotConfig(
+        name=cfg.name,
+        usd_asset=cfg.usd_asset,
+        rl_task=cfg.rl_task,
+        imu=imu_cfg,
+        servos=servo_cfg,
+        calibration_dir=cfg.calibration_dir,
+    )
+
+
+def _cmd_robot_state(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+    safety = SafetyConfig(disable_torque_on_exit=False)
+    period_s = 1.0 / max(0.5, float(args.hz))
+    unit = "rad" if args.radians else "deg"
+
+    with ArgoRobotInterface(
+        eff_cfg,
+        mock=args.mock,
+        simulate_servos=args.simulate,
+        safety=safety,
+        imu_hz=args.imu_hz,
+    ) as robot:
+        print(
+            f"=== Argo Unified Robot State (read-only, units={unit}, {args.hz:.1f} Hz) ==="
+        )
+        print("Press Ctrl+C to stop.\n")
+        start_t = time.monotonic()
+        try:
+            while True:
+                loop_t0 = time.monotonic()
+                obs = robot.read_observation(check_safety=False)
+                timing = robot.last_timing
+                roll_b, pitch_b, yaw_b = quat_to_euler_deg(obs.base_quat_wxyz)
+                gx, gy, gz = obs.projected_gravity
+                wx, wy, wz = obs.base_ang_vel
+                elapsed = loop_t0 - start_t
+                t_ms = timing.total_ms if timing is not None else 0.0
+                print(
+                    f"[t={elapsed:6.2f}s | {t_ms:4.1f}ms] "
+                    f"IMU rpy=({roll_b:+5.1f},{pitch_b:+5.1f},{yaw_b:+5.1f})° "
+                    f"tilt={obs.tilt_deg:4.1f}° g=({gx:+.2f},{gy:+.2f},{gz:+.2f}) "
+                    f"w=({wx:+.2f},{wy:+.2f},{wz:+.2f}) rad/s"
+                )
+                pos_map = obs.joint_pos_dict()
+                vel_map = obs.joint_vel_dict()
+                for leg in ("right", "left"):
+                    items: list[str] = []
+                    for suffix, short in (
+                        ("hip_pitch", "HP"),
+                        ("hip_roll", "HR"),
+                        ("knee_pitch", "KP"),
+                        ("ankle_pitch", "AP"),
+                        ("ankle_roll", "AR"),
+                    ):
+                        jname = f"{leg}_{suffix}"
+                        p = pos_map[jname]
+                        v = vel_map[jname]
+                        if args.radians:
+                            items.append(f"{short}={p:+.3f}({v:+.2f})")
+                        else:
+                            items.append(f"{short}={math.degrees(p):+5.1f}°")
+                    print(f"  {leg:<5s}: " + "  ".join(items))
+
+                if args.once:
+                    break
+                if args.duration is not None and (time.monotonic() - start_t) >= args.duration:
+                    break
+                sleep_s = period_s - (time.monotonic() - loop_t0)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        except KeyboardInterrupt:
+            print("\nStopped by user.")
+    return 0
+
+
+def _cmd_robot_benchmark(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+    safety = SafetyConfig(disable_torque_on_exit=False)
+    with ArgoRobotInterface(
+        eff_cfg,
+        mock=args.mock,
+        simulate_servos=args.simulate,
+        safety=safety,
+        imu_hz=args.imu_hz,
+    ) as robot:
+        res = robot.benchmark_loop(duration_s=args.duration, target_hz=args.target_hz)
+
+    print("=== Argo Unified Interface Loop Benchmark (read-only) ===")
+    print(f"Samples:       {res.samples} in {res.elapsed_s:.2f} s")
+    print(f"Achieved rate: {res.achieved_hz:.1f} Hz (target: {res.target_hz:.1f} Hz)")
+    print(
+        f"Cycle time:    mean={res.mean_total_ms:.2f} ms, "
+        f"p50={res.p50_total_ms:.2f} ms, p95={res.p95_total_ms:.2f} ms, max={res.max_total_ms:.2f} ms"
+    )
+    print(
+        f"Breakdown:     IMU={res.mean_imu_ms:.2f} ms | "
+        f"ServoRead={res.mean_servo_ms:.2f} ms | "
+        f"AnkleFK={res.mean_fk_ms:.3f} ms | AnkleIK={res.mean_ik_ms:.3f} ms"
+    )
+    print(
+        f"IMU health:    events={res.imu_health.sensor_events}, "
+        f"read_err={res.imu_health.read_errors}, write_err={res.imu_health.write_errors}, "
+        f"resets={res.imu_health.hub_resets}"
+    )
+    print(
+        f"Servo bus:     txns={res.servo_stats.transactions}, "
+        f"timeouts={res.servo_stats.timeouts}, csum_err={res.servo_stats.checksum_errors}, "
+        f"io_err={res.servo_stats.io_errors}"
+    )
+    if res.warnings:
+        print("\nWarnings:")
+        for w in res.warnings:
+            print(f"  - {w}")
+        return 1
+    print("\nBenchmark result: PASS")
+    return 0
+
+
+_USD_CROUCH_DEG: dict[str, float] = {
+    "right_hip_pitch": -35.0,
+    "right_hip_roll": 0.0,
+    "right_knee_pitch": 55.0,
+    "right_ankle_pitch": -20.0,
+    "right_ankle_roll": 0.0,
+    "left_hip_pitch": -35.0,
+    "left_hip_roll": 0.0,
+    "left_knee_pitch": 55.0,
+    "left_ankle_pitch": -20.0,
+    "left_ankle_roll": 0.0,
+}
+
+
+def _cmd_robot_command(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+    targets_rad: dict[str, float] = {}
+    if args.home:
+        targets_rad = {name: 0.0 for name in USD_JOINT_ORDER}
+    elif args.crouch:
+        targets_rad = {name: math.radians(val) for name, val in _USD_CROUCH_DEG.items()}
+
+    if args.set:
+        for item in args.set:
+            if "=" not in item:
+                raise ValueError(f"Expected JOINT=VALUE in --set, got {item!r}")
+            jname, raw_val = item.split("=", 1)
+            jname = jname.strip()
+            if jname not in USD_JOINT_ORDER:
+                raise ValueError(
+                    f"Unknown USD joint {jname!r}. Valid joints: {', '.join(USD_JOINT_ORDER)}"
+                )
+            v = float(raw_val)
+            targets_rad[jname] = v if args.radians else math.radians(v)
+
+    if not targets_rad:
+        raise ValueError("Specify --home, --crouch, and/or --set JOINT=VALUE.")
+
+    safety = SafetyConfig(
+        disable_torque_on_exit=bool(args.execute and args.torque_off_on_exit),
+        clamp_to_limits=not args.no_clamp,
+    )
+    with ArgoRobotInterface(
+        eff_cfg,
+        mock=args.mock,
+        simulate_servos=args.simulate,
+        safety=safety,
+        imu_hz=args.imu_hz,
+    ) as robot:
+        obs = robot.read_observation(check_safety=False)
+        servo_deg, applied_rad, clamped = robot.usd_rad_to_servo_deg(targets_rad)
+
+        print(
+            f"=== Argo USD Joint Command ({'EXECUTE' if args.execute else 'DRY RUN'}) ==="
+        )
+        print(f"Duration: {args.time_ms} ms")
+        print(f"{'USD Joint':<20s} {'Cur(deg)':>9s} {'Tgt(deg)':>9s} {'Tgt(rad)':>9s}  Note")
+        print("-" * 62)
+        cur_map = obs.joint_pos_dict()
+        for name in robot.joint_names:
+            note = "clamped" if name in clamped else ""
+            print(
+                f"{name:<20s} {math.degrees(cur_map[name]):+8.2f}° "
+                f"{math.degrees(applied_rad[name]):+8.2f}° {applied_rad[name]:+8.4f}  {note}"
+            )
+        print("\nMapped Hiwonder servo targets:")
+        for j, sdeg in zip(robot.servos.config.joints, servo_deg, strict=True):
+            print(f"  ID {j.servo_id:2d} ({j.name:<18s}): {sdeg:6.2f}°")
+
+        if not args.execute:
+            print("\nDry run only — support the robot and pass --execute to move.")
+            return 0
+
+        robot.move_to_usd_pose(
+            targets_rad,
+            time_ms=args.time_ms,
+            enable_torque=args.enable_torque,
+            wait=True,
+        )
+        print(f"\nExecuted synchronized USD joint move over {args.time_ms} ms.")
+        if args.hold_s > 0:
+            time.sleep(args.hold_s)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -908,6 +1153,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run sweep automatically without per-move interactive prompts",
     )
     p_sank.set_defaults(handler=_cmd_servo_test_ankles)
+
+    # ---- robot group (unified IMU + 10-DOF USD/RL interface) ----
+    rob_parser = top.add_parser(
+        "robot", help="Unified IMU + 10-DOF USD/RL joint-space state, commands, and loop benchmark"
+    )
+    rob_sub = rob_parser.add_subparsers(dest="rob_cmd", required=True)
+
+    p_rstate = rob_sub.add_parser(
+        "state",
+        help="Stream live unified PhysicalObservation (IMU + 10 USD joints via ankle FK)",
+    )
+    _add_robot_hw_args(p_rstate)
+    p_rstate.add_argument("--hz", type=float, default=10.0, help="Display rate in Hz (default: 10)")
+    p_rstate.add_argument("--duration", type=float, default=None, help="Optional duration in seconds")
+    p_rstate.add_argument("--once", action="store_true", help="Read and print a single snapshot, then exit")
+    p_rstate.add_argument("--radians", action="store_true", help="Display joint positions/velocities in rad & rad/s")
+    p_rstate.set_defaults(handler=_cmd_robot_state)
+
+    p_rbench = rob_sub.add_parser(
+        "benchmark",
+        help="Read-only end-to-end IMU + 10-servo poll + FK/IK latency and achievable Hz benchmark",
+    )
+    _add_robot_hw_args(p_rbench)
+    p_rbench.add_argument("--duration", type=float, default=3.0, help="Benchmark duration in seconds (default: 3.0)")
+    p_rbench.add_argument("--target-hz", type=float, default=50.0, help="Target RL control rate in Hz (default: 50.0)")
+    p_rbench.set_defaults(handler=_cmd_robot_benchmark)
+
+    p_rcmd = rob_sub.add_parser(
+        "command",
+        help="Preview or execute a synchronized move in 10-DOF USD joint coordinates (dry-run by default)",
+    )
+    _add_robot_hw_args(p_rcmd)
+    pose_sel = p_rcmd.add_mutually_exclusive_group()
+    pose_sel.add_argument("--home", action="store_true", help="Target 0.0 deg on all 10 USD joints")
+    pose_sel.add_argument("--crouch", action="store_true", help="Target balanced USD crouch pose (hip -35°, knee +55°, ankle -20°)")
+    p_rcmd.add_argument(
+        "--set",
+        nargs="+",
+        metavar="JOINT=VAL",
+        help="Override specific USD joints (degrees by default, or --radians), e.g. right_knee_pitch=30 right_ankle_pitch=-15",
+    )
+    p_rcmd.add_argument("--radians", action="store_true", help="Interpret --set values as radians instead of degrees")
+    p_rcmd.add_argument("--time-ms", type=int, default=1500, help="Synchronized move duration in ms (default: 1500)")
+    p_rcmd.add_argument("--hold-s", type=float, default=0.0, help="Optional seconds to hold after move completes")
+    p_rcmd.add_argument("--no-clamp", action="store_true", help="Error instead of clamping targets that exceed USD/HW limits")
+    p_rcmd.add_argument("--execute", action="store_true", help="Actually send move command (dry-run by default)")
+    p_rcmd.add_argument("--enable-torque", action="store_true", help="Enable torque before moving")
+    p_rcmd.add_argument(
+        "--torque-off-on-exit",
+        action="store_true",
+        help="Disable torque on all servos before exiting",
+    )
+    p_rcmd.set_defaults(handler=_cmd_robot_command)
 
     return parser
 

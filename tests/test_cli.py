@@ -151,6 +151,23 @@ class TestCli(unittest.TestCase):
             0,
         )
 
+    def test_robot_cli_mock(self) -> None:
+        self.assertEqual(main(["robot", "state", "--mock", "--once"]), 0)
+        self.assertEqual(main(["robot", "state", "--mock", "--once", "--radians"]), 0)
+        self.assertEqual(
+            main(["robot", "benchmark", "--mock", "--duration", "0.03", "--target-hz", "50"]),
+            0,
+        )
+        self.assertEqual(main(["robot", "command", "--mock", "--crouch"]), 0)
+        self.assertEqual(
+            main([
+                "robot", "command", "--mock", "--home",
+                "--set", "right_knee_pitch=25", "right_ankle_pitch=-12",
+                "--time-ms", "0", "--execute", "--enable-torque", "--torque-off-on-exit",
+            ]),
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

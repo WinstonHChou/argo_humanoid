@@ -7,7 +7,7 @@ import time
 from typing import Literal
 
 from ..config import ImuConfig
-from ..math_utils import QuatWxyz, quat_normalize
+from ..math_utils import QuatWxyz, quat_multiply, quat_normalize
 from .types import (
     AccuracyLevel,
     BusHealth,
@@ -36,6 +36,7 @@ class MockImu:
         ramp_cycles: int = 0,
         simulated_read_errors: int = 0,
         step_sleep: bool = True,
+        true_quat_wxyz: QuatWxyz | None = None,
     ) -> None:
         self._config = config or ImuConfig(transport="mock")
         self._open = False
@@ -43,6 +44,9 @@ class MockImu:
         self._initial_accuracy = initial_accuracy
         self._ramp_cycles = max(0, ramp_cycles)
         self._simulated_read_errors = simulated_read_errors
+        self._true_quat_wxyz: QuatWxyz | None = (
+            quat_normalize(true_quat_wxyz) if true_quat_wxyz is not None else None
+        )
 
         self._cycle = 0
         self._sequence = 0
@@ -149,7 +153,12 @@ class MockImu:
 
         # Tiny deterministic ripple representing a stationary upright sensor on a bench.
         wobble = 0.002 * math.sin(self._cycle * 0.3)
-        q_orient = quat_normalize((1.0, wobble * 0.2, -wobble * 0.2, 0.0))
+        q_wobble = quat_normalize((1.0, wobble * 0.2, -wobble * 0.2, 0.0))
+        q_orient = (
+            quat_normalize(quat_multiply(self._true_quat_wxyz, q_wobble))
+            if self._true_quat_wxyz is not None
+            else q_wobble
+        )
         acc_val = (0.02 * math.sin(self._cycle), -0.02 * math.cos(self._cycle), 9.80665)
         gyr_val = (0.001 * math.sin(self._cycle), 0.001 * math.cos(self._cycle), -0.0005)
         mag_val = (22.0, -5.0, -42.0)

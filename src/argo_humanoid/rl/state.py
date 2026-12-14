@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import Any
 
 from ..imu.types import ImuSnapshot
 from ..math_utils import QuatWxyz, Vec3, projected_gravity
+
+# Canonical 10-DOF USD revolute joint order matching assets/usd/robot.usda.
+USD_JOINT_ORDER: tuple[str, ...] = (
+    "right_hip_pitch",
+    "right_hip_roll",
+    "right_knee_pitch",
+    "right_ankle_pitch",
+    "right_ankle_roll",
+    "left_hip_pitch",
+    "left_hip_roll",
+    "left_knee_pitch",
+    "left_ankle_pitch",
+    "left_ankle_roll",
+)
 
 
 @dataclass(frozen=True)
@@ -16,8 +32,10 @@ class PhysicalObservation:
     - ``base_ang_vel``: Body-frame angular velocity ``(wx, wy, wz)`` in rad/s.
     - ``projected_gravity``: Unit gravity vector in body frame ``(0, 0, -1)`` when upright.
     - ``base_lin_acc``: Calibrated body-frame acceleration in m/s^2.
-    - ``joint_pos_rad``: Joint positions relative to home pose (radians).
-    - ``joint_vel_rad_s``: Estimated joint velocities (rad/s).
+    - ``joint_pos_rad``: USD joint positions relative to straight-standing home (radians).
+    - ``joint_vel_rad_s``: Estimated USD joint velocities (rad/s).
+    - ``joint_names``: Joint names corresponding 1:1 with ``joint_pos_rad`` and ``joint_vel_rad_s``.
+    - ``raw_servo_deg``: Underlying 10 raw Hiwonder servo angles in config bus order (degrees).
     """
 
     timestamp_ns: int
@@ -27,6 +45,52 @@ class PhysicalObservation:
     base_lin_acc: Vec3
     joint_pos_rad: tuple[float, ...] = ()
     joint_vel_rad_s: tuple[float, ...] = ()
+    joint_names: tuple[str, ...] = ()
+    raw_servo_deg: tuple[float, ...] = ()
+
+    @property
+    def tilt_deg(self) -> float:
+        """Body tilt angle from upright ``projected_gravity = (0, 0, -1)`` in degrees."""
+        gz = max(-1.0, min(1.0, -float(self.projected_gravity[2])))
+        return math.degrees(math.acos(gz))
+
+    def joint_pos_dict(self) -> dict[str, float]:
+        """Map each USD joint name to its current position in radians."""
+        return dict(zip(self.joint_names, self.joint_pos_rad, strict=True))
+
+    def joint_vel_dict(self) -> dict[str, float]:
+        """Map each USD joint name to its current estimated velocity in rad/s."""
+        return dict(zip(self.joint_names, self.joint_vel_rad_s, strict=True))
+
+    def to_policy_vector(self, *, include_lin_acc: bool = False) -> tuple[float, ...]:
+        """Flatten proprioception into a tuple suitable for an RL policy network.
+
+        Default order (26-D for 10 joints):
+        ``base_ang_vel (3) + projected_gravity (3) + joint_pos_rad (10) + joint_vel_rad_s (10)``.
+        """
+        parts: list[float] = [
+            *self.base_ang_vel,
+            *self.projected_gravity,
+        ]
+        if include_lin_acc:
+            parts.extend(self.base_lin_acc)
+        parts.extend(self.joint_pos_rad)
+        parts.extend(self.joint_vel_rad_s)
+        return tuple(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp_ns": self.timestamp_ns,
+            "base_quat_wxyz": list(self.base_quat_wxyz),
+            "base_ang_vel": list(self.base_ang_vel),
+            "projected_gravity": list(self.projected_gravity),
+            "base_lin_acc": list(self.base_lin_acc),
+            "tilt_deg": self.tilt_deg,
+            "joint_names": list(self.joint_names),
+            "joint_pos_rad": list(self.joint_pos_rad),
+            "joint_vel_rad_s": list(self.joint_vel_rad_s),
+            "raw_servo_deg": list(self.raw_servo_deg),
+        }
 
     @classmethod
     def from_imu_snapshot(
@@ -35,6 +99,8 @@ class PhysicalObservation:
         *,
         joint_pos_rad: tuple[float, ...] = (),
         joint_vel_rad_s: tuple[float, ...] = (),
+        joint_names: tuple[str, ...] = (),
+        raw_servo_deg: tuple[float, ...] = (),
     ) -> PhysicalObservation:
         if snap.orientation is None:
             raise ValueError("ImuSnapshot has no orientation sample yet.")
@@ -49,4 +115,6 @@ class PhysicalObservation:
             base_lin_acc=lin_acc,
             joint_pos_rad=joint_pos_rad,
             joint_vel_rad_s=joint_vel_rad_s,
+            joint_names=joint_names,
+            raw_servo_deg=raw_servo_deg,
         )

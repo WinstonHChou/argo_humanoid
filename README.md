@@ -19,10 +19,14 @@ argo_humanoid/
 ├── src/argo_humanoid/
 │   ├── config.py                        # RobotConfig, ImuConfig, ServoBusConfig, JointSpec
 │   ├── math_utils.py                    # Quaternions (w,x,y,z), ZYX Euler, projected gravity
+│   ├── usd_limits.py                    # USD revolute joint limit parser & USD ∩ HW mapping
+│   ├── ankle_kinematics.py              # Exact CAD 2-DOF parallel ankle IK, FK, Jacobian
 │   ├── imu/                             # Bno085I2cImu (bno08x_sdk) + software MockImu
-│   ├── calibration/imu.py               # CEVA Doc 1000-4044 calibrate, verify, probe, tare, mounting
-│   ├── servos/bus.py                    # HiwonderServoBus foundation (next phase)
-│   ├── rl/state.py                      # PhysicalObservation matching Isaac Lab Z-up conventions
+│   ├── calibration/                     # IMU (CEVA 1000-4044) & servo homing/limit/ankle sweeps
+│   ├── servos/                          # HiwonderServoBus (hiwonder_bus) + MockServoBus
+│   ├── rl/
+│   │   ├── state.py                     # PhysicalObservation & 10-DOF USD_JOINT_ORDER
+│   │   └── interface.py                 # Unified ArgoRobotInterface (IMU + 10 servos + ankle IK/FK + safety)
 │   └── cli.py                           # Unified `argo-setup` CLI
 ├── scripts/                             # Existing bench gait scripts
 ├── tests/                               # Offline unit & CLI test suite
@@ -197,6 +201,41 @@ uv run argo-setup servo test-ankles --leg right --pitch-deg -15 --roll-deg 0 --e
 
 ---
 
+## Phase 3: Unified Robot Interface (`ArgoRobotInterface` & `argo-setup robot`)
+
+`ArgoRobotInterface` bridges the BNO085 IMU and all 10 Hiwonder servos into the 10-DOF USD/RL joint space (`USD_JOINT_ORDER`, or any custom policy joint permutation):
+- **Direct-drive mapping:** converts servos `13–15` / `23–25` to/from USD radians using `home_deg = 120.0°` and exact USD signs (`usd_limits.py`).
+- **Coupled 2-DOF parallel ankles:** converts servos `11/12` and `21/22` ↔ `(ankle_pitch, ankle_roll)` via warm-started damped Newton-Raphson FK and closed-form 3D sphere-circle IK (with radial workspace projection for unreachable corners).
+- **Observation & safety:** builds `PhysicalObservation` (`projected_gravity`, `base_ang_vel`, `joint_pos`, `joint_vel` via EMA finite-difference), enforces `USD ∩ HW` limits, per-step slew clamping, and automatic `broadcast_stop` + torque-OFF tilt cutoff (`SafetyViolation`).
+
+```bash
+# 1. Read-only live USD-space observation stream (IMU + 10-DOF joints & velocities)
+uv run argo-setup robot state --once
+uv run argo-setup robot state --hz 20 --radians
+
+# 2. Measure achievable real-hardware read/FK loop rate (read-only)
+uv run argo-setup robot benchmark --duration 5 --target-hz 50
+
+# 3. Command USD-space poses (dry-run by default; support the robot before --execute)
+uv run argo-setup robot command --crouch
+uv run argo-setup robot command --crouch --execute --enable-torque --time-ms 800
+uv run argo-setup robot command --home --set right_ankle_pitch=-10 --set left_ankle_pitch=-10 --execute
+```
+
+Python usage inside a policy loop:
+
+```python
+from argo_humanoid import ArgoRobotInterface, RobotConfig, SafetyConfig
+
+cfg = RobotConfig.load("configs/robot.json")
+with ArgoRobotInterface(cfg, safety=SafetyConfig(max_tilt_deg=45.0)) as robot:
+    robot.set_torque(True)
+    obs = robot.read_observation()           # PhysicalObservation (26-D via obs.to_policy_vector())
+    robot.send_joint_targets_rad([0.0] * 10, time_ms=20)
+```
+
+---
+
 ## Testing Without Hardware
 
 ```bash
@@ -207,16 +246,19 @@ uv sync
 uv run pytest
 uv run ruff check src tests
 
-# Dry-run any IMU or servo command with the software simulator
+# Dry-run any IMU, servo, or robot interface command with the software simulator
 uv run argo-setup imu probe --mock
 uv run argo-setup imu calibrate --mock --auto-finish --hold-ready-s 0 --yes
 uv run argo-setup imu verify --mock --duration 1
 uv run argo-setup servo probe --mock
 uv run argo-setup servo verify --mock
+uv run argo-setup robot state --mock --once
+uv run argo-setup robot benchmark --mock --duration 0.2
+uv run argo-setup robot command --mock --crouch
 ```
 
 ---
 
 ## Next Physical Setup Phases
-- **Phase 2 (continued) — Servo Limits & Differential Ankle Kinematics:** Measure safe joint travel limits, write EEPROM protection limits (`argo-setup servo limits`), and calibrate the parallel 2-DOF ankle coupling (`11/12`, `21/22` ↔ `ankle_pitch`, `ankle_roll`) against `assets/usd/robot.usda`.
-- **Phase 3 — RL Policy Runner:** Stream `PhysicalObservation` (`projected_gravity`, `base_ang_vel`, `joint_pos`, `joint_vel`) into policies exported from `externals/argo_humanoid_rl`.
+- **Actuator System-ID:** Measure real bus round-trip latency, step response, and torque/speed tracking on Jetson (`argo-setup robot benchmark`) to tune sim-to-real actuator dynamics in `externals/argo_humanoid_rl`.
+- **RL Policy Runner:** Load an exported TorchScript/ONNX locomotion policy from `externals/argo_humanoid_rl` on top of `ArgoRobotInterface` (`obs.to_policy_vector()` → `send_joint_targets_rad()`).
