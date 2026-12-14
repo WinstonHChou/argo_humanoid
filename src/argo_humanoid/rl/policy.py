@@ -20,8 +20,10 @@ Action formula:
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import select
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -479,9 +481,30 @@ class PolicyRunSummary:
     imu_errors: int
     servo_errors: int
     log_path: str | None = None
+    interventions: tuple[tuple[int, float, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _poll_stdin_intervention() -> str | None:
+    """Non-blocking check for an operator Enter/label line on an interactive TTY stdin."""
+    stdin = sys.stdin
+    if stdin is None:
+        return None
+    try:
+        if not stdin.isatty():
+            return None
+        fd = stdin.fileno()
+        ready, _, _ = select.select([fd], [], [], 0.0)
+        if not ready:
+            return None
+        line = stdin.readline()
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return None
+    if not line:
+        return None
+    return line.strip() or "manual"
 
 
 def run_policy(
@@ -494,6 +517,7 @@ def run_policy(
     yes: bool = False,
     out: TextIO | None = None,
     input_fn: Callable[[str], str] = input,
+    intervention_poller: Callable[[], str | None] | None = None,
 ) -> PolicyRunSummary:
     """Preview or execute a standalone RL locomotion policy on ``ArgoRobotInterface``."""
     stream = out if out is not None else sys.stdout
@@ -661,6 +685,10 @@ def run_policy(
     slew_limited_steps = 0
     steps = 0
     elapsed_s = 0.0
+    interventions: list[tuple[int, float, str]] = []
+    poll_intervention = (
+        intervention_poller if intervention_poller is not None else _poll_stdin_intervention
+    )
 
     log_fp: TextIO | None = None
     log_path_str: str | None = None
@@ -721,7 +749,7 @@ def run_policy(
 
         print(
             f"Policy loop ACTIVE at {contract.control_hz:.1f} Hz "
-            f"(Press Ctrl+C for immediate E-stop & torque OFF)...",
+            f"(Press Enter anytime to mark an intervention; Ctrl+C for immediate E-stop & torque OFF)...",
             file=stream,
         )
 
@@ -792,6 +820,17 @@ def run_policy(
             t_step1 = time.perf_counter()
             cycle_ms = (t_step1 - t_step0) * 1000.0
 
+            intervention_label = poll_intervention()
+            intervention_t_s: float | None = None
+            if intervention_label is not None:
+                intervention_t_s = time.perf_counter() - t_loop_start
+                interventions.append((steps, round(intervention_t_s, 5), intervention_label))
+                print(
+                    f"[INTERVENTION #{len(interventions)} @ t={intervention_t_s:5.2f}s | step={steps:4d}] "
+                    f"{intervention_label}",
+                    file=stream,
+                )
+
             steps += 1
             cycle_ms_list.append(cycle_ms)
             infer_ms_list.append(infer_ms)
@@ -808,16 +847,27 @@ def run_policy(
                     "t_s": round(loop_t, 5),
                     "cmd": [round(x, 4) for x in cur_cmd],
                     "tilt_deg": round(obs.tilt_deg, 3),
+                    "imu_age_ms": (
+                        round(obs.imu_age_ms, 3) if obs.imu_age_ms is not None else None
+                    ),
+                    "imu_ts_ns": obs.timestamp_ns,
                     "base_ang_vel": [round(x, 5) for x in obs.base_ang_vel],
                     "projected_gravity": [round(x, 5) for x in obs.projected_gravity],
                     "joint_pos_rad": [round(x, 5) for x in obs.joint_pos_rad],
                     "joint_vel_rad_s": [round(x, 5) for x in obs.joint_vel_rad_s],
+                    "servo_fresh": list(obs.servo_fresh),
+                    "joint_fresh": list(obs.joint_fresh),
                     "action": [round(x, 5) for x in eff_action],
                     "q_target_rad": [round(x, 5) for x in cmd_summary.applied_rad],
                     "cycle_ms": round(cycle_ms, 3),
                     "infer_ms": round(infer_ms, 3),
                     "clamped": list(cmd_summary.clamped_joints),
                     "slew_limited": list(cmd_summary.slew_limited_joints),
+                    "intervention": intervention_label is not None,
+                    "intervention_t_s": (
+                        round(intervention_t_s, 5) if intervention_t_s is not None else None
+                    ),
+                    "intervention_label": intervention_label,
                 }
                 log_fp.write(json.dumps(rec) + "\n")
 
@@ -904,6 +954,7 @@ def run_policy(
         imu_errors=imu_err,
         servo_errors=srv_err,
         log_path=log_path_str,
+        interventions=tuple(interventions),
     )
 
     print("\n=== Policy Run Summary ===", file=stream)
@@ -931,6 +982,11 @@ def run_policy(
         f"servo_read_drops={summary.servo_read_drops}",
         file=stream,
     )
+    if summary.interventions:
+        marks = ", ".join(
+            f"(step={st}, t={ts:.2f}s, {lbl!r})" for st, ts, lbl in summary.interventions
+        )
+        print(f"  Interventions : {len(summary.interventions)} [{marks}]", file=stream)
     if summary.log_path:
         print(f"  Episode log   : {summary.log_path}", file=stream)
     return summary

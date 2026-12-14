@@ -36,6 +36,10 @@ class PhysicalObservation:
     - ``joint_vel_rad_s``: Estimated USD joint velocities (rad/s).
     - ``joint_names``: Joint names corresponding 1:1 with ``joint_pos_rad`` and ``joint_vel_rad_s``.
     - ``raw_servo_deg``: Underlying 10 raw Hiwonder servo angles in config bus order (degrees).
+    - ``servo_fresh``: Per-servo freshness flags in config bus order (``False`` on dropped read).
+    - ``joint_fresh``: Per-joint freshness flags in ``joint_names`` order (for coupled ankles,
+      both low and high servos must be fresh).
+    - ``imu_age_ms``: Age of the IMU orientation sample relative to observation completion (ms).
     """
 
     timestamp_ns: int
@@ -47,6 +51,9 @@ class PhysicalObservation:
     joint_vel_rad_s: tuple[float, ...] = ()
     joint_names: tuple[str, ...] = ()
     raw_servo_deg: tuple[float, ...] = ()
+    servo_fresh: tuple[bool, ...] = ()
+    joint_fresh: tuple[bool, ...] = ()
+    imu_age_ms: float | None = None
 
     @property
     def tilt_deg(self) -> float:
@@ -81,6 +88,7 @@ class PhysicalObservation:
     def to_dict(self) -> dict[str, Any]:
         return {
             "timestamp_ns": self.timestamp_ns,
+            "imu_age_ms": self.imu_age_ms,
             "base_quat_wxyz": list(self.base_quat_wxyz),
             "base_ang_vel": list(self.base_ang_vel),
             "projected_gravity": list(self.projected_gravity),
@@ -90,6 +98,8 @@ class PhysicalObservation:
             "joint_pos_rad": list(self.joint_pos_rad),
             "joint_vel_rad_s": list(self.joint_vel_rad_s),
             "raw_servo_deg": list(self.raw_servo_deg),
+            "servo_fresh": list(self.servo_fresh),
+            "joint_fresh": list(self.joint_fresh),
         }
 
     @classmethod
@@ -101,6 +111,9 @@ class PhysicalObservation:
         joint_vel_rad_s: tuple[float, ...] = (),
         joint_names: tuple[str, ...] = (),
         raw_servo_deg: tuple[float, ...] = (),
+        servo_fresh: tuple[bool, ...] = (),
+        joint_fresh: tuple[bool, ...] = (),
+        imu_age_ms: float | None = None,
     ) -> PhysicalObservation:
         if snap.orientation is None:
             raise ValueError("ImuSnapshot has no orientation sample yet.")
@@ -117,4 +130,7 @@ class PhysicalObservation:
             joint_vel_rad_s=joint_vel_rad_s,
             joint_names=joint_names,
             raw_servo_deg=raw_servo_deg,
+            servo_fresh=servo_fresh,
+            joint_fresh=joint_fresh,
+            imu_age_ms=imu_age_ms,
         )

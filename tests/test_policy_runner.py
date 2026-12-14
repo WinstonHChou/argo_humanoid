@@ -223,6 +223,14 @@ class TestPolicyRunner(unittest.TestCase):
 
             # 2. Active execution: stands up, feeds last_action=0 on step 0 then step_act, logs JSONL, turns torque OFF
             policy.seen_obs.clear()
+            poll_calls = 0
+
+            def _fake_intervention() -> str | None:
+                nonlocal poll_calls
+                idx = poll_calls
+                poll_calls += 1
+                return "catch" if idx == 1 else None
+
             with ArgoRobotInterface(
                 cfg,
                 imu=MockImu(cfg.imu, step_sleep=False),
@@ -248,6 +256,7 @@ class TestPolicyRunner(unittest.TestCase):
                     execute=True,
                     yes=True,
                     out=buf,
+                    intervention_poller=_fake_intervention,
                 )
 
             self.assertTrue(summary.executed)
@@ -259,12 +268,28 @@ class TestPolicyRunner(unittest.TestCase):
             self.assertEqual(policy.seen_obs[1][29:39], step_act)
             # Torque must be disabled on exit
             self.assertTrue(all(not servos.state_for(sid).torque_enabled for sid in cfg.servos.servo_ids))
-            # JSONL log exists and has valid records
+            # Intervention marker recorded on step 1
+            self.assertEqual(len(summary.interventions), 1)
+            self.assertEqual(summary.interventions[0][0], 1)
+            self.assertEqual(summary.interventions[0][2], "catch")
+            # JSONL log exists and has valid records including freshness, IMU age, and interventions
             lines = log_path.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), summary.steps)
             rec0 = json.loads(lines[0])
+            rec1 = json.loads(lines[1])
             self.assertEqual(rec0["step"], 0)
             self.assertEqual(len(rec0["q_target_rad"]), 10)
+            self.assertEqual(rec0["servo_fresh"], [True] * 10)
+            self.assertEqual(rec0["joint_fresh"], [True] * 10)
+            self.assertIsNotNone(rec0["imu_age_ms"])
+            self.assertGreaterEqual(rec0["imu_age_ms"], 0.0)
+            self.assertGreater(rec0["imu_ts_ns"], 0)
+            self.assertFalse(rec0["intervention"])
+            self.assertIsNone(rec0["intervention_t_s"])
+            self.assertIsNone(rec0["intervention_label"])
+            self.assertTrue(rec1["intervention"])
+            self.assertIsNotNone(rec1["intervention_t_s"])
+            self.assertEqual(rec1["intervention_label"], "catch")
             expected_lhp = contract.default_joint_pos[0] + contract.action_scale * step_act[0]
             self.assertAlmostEqual(rec0["q_target_rad"][0], expected_lhp, places=4)
 

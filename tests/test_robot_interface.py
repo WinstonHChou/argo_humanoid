@@ -266,6 +266,11 @@ class TestArgoRobotInterface(unittest.TestCase):
                 math.radians(-10.0),
                 places=3,
             )
+            self.assertEqual(obs_ok.servo_fresh, (True,) * 10)
+            self.assertEqual(obs_ok.joint_fresh, (True,) * 10)
+            self.assertIsNotNone(obs_ok.imu_age_ms)
+            assert obs_ok.imu_age_ms is not None
+            self.assertGreaterEqual(obs_ok.imu_age_ms, 0.0)
 
             # Transient single-packet drop on ID 11 -> obs stays finite & holds -10°
             servos.drop_id11 = True
@@ -277,6 +282,12 @@ class TestArgoRobotInterface(unittest.TestCase):
                 places=3,
             )
             self.assertTrue(math.isnan(obs_drop1.raw_servo_deg[0]))
+            self.assertFalse(obs_drop1.servo_fresh[0])
+            self.assertTrue(all(obs_drop1.servo_fresh[1:]))
+            jf_map = dict(zip(obs_drop1.joint_names, obs_drop1.joint_fresh, strict=True))
+            self.assertFalse(jf_map["right_ankle_pitch"])
+            self.assertFalse(jf_map["right_ankle_roll"])
+            self.assertTrue(jf_map["left_ankle_pitch"])
             self.assertEqual(robot.servo_read_drops, 1)
 
             # Second consecutive drop is still within limit (<= 2)

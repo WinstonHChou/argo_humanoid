@@ -764,11 +764,13 @@ class ArgoRobotInterface:
         alpha = self._vel_alpha
         max_vel_dt_s = self._safety.max_vel_dt_s
         new_vel: list[float] = []
+        joint_fresh: list[bool] = []
         for i, cur_p in enumerate(joint_pos_rad):
             prev_ts = self._prev_joint_ts_ns[i]
             prev_p = self._prev_joint_pos_rad[i]
             prev_v = self._filtered_vel_rad_s[i]
             is_fresh = all(servo_fresh[b_idx] for b_idx in self._joint_servo_indices[i])
+            joint_fresh.append(is_fresh)
             if is_fresh and math.isfinite(cur_p):
                 if prev_ts is not None and prev_p is not None and math.isfinite(prev_p):
                     dt_s = (now_ns - prev_ts) * 1e-9
@@ -793,12 +795,19 @@ class ArgoRobotInterface:
         self._filtered_vel_rad_s = tuple(new_vel)
         t3 = time.perf_counter()
 
+        imu_age_ms: float | None = None
+        if imu_snap.orientation is not None and imu_snap.orientation.host_timestamp_ns > 0:
+            imu_age_ms = (now_ns - imu_snap.orientation.host_timestamp_ns) * 1e-6
+
         obs = PhysicalObservation.from_imu_snapshot(
             imu_snap,
             joint_pos_rad=joint_pos_rad,
             joint_vel_rad_s=self._filtered_vel_rad_s,
             joint_names=self._joint_names,
             raw_servo_deg=tuple(float(a) for a in raw_angles),
+            servo_fresh=tuple(servo_fresh),
+            joint_fresh=tuple(joint_fresh),
+            imu_age_ms=imu_age_ms,
         )
         self._last_observation = obs
         self._last_timing = ObservationTiming(
