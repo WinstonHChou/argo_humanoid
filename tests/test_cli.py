@@ -167,6 +167,26 @@ class TestCli(unittest.TestCase):
             ]),
             0,
         )
+        self.assertEqual(main(["robot", "sysid", "--mock", "--leg", "right"]), 0)
+        with tempfile.TemporaryDirectory() as td:
+            rep = Path(td) / "sysid.json"
+            self.assertEqual(
+                main([
+                    "robot", "sysid", "--mock",
+                    "--joints", "right_hip_pitch", "right_ankle_pitch",
+                    "--freqs", "2.0",
+                    "--step-hold-s", "0.03",
+                    "--min-sine-duration-s", "0.06",
+                    "--sine-cycles", "1.0",
+                    "--bus-probe-s", "0.03",
+                    "--settle-time-ms", "0",
+                    "--no-traces",
+                    "--save-report", str(rep),
+                    "--execute",
+                ]),
+                0,
+            )
+            self.assertTrue(rep.exists())
 
 
 if __name__ == "__main__":

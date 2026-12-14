@@ -13,7 +13,7 @@
     "advert_timeout_ms": 5000,
     "mode": "6dof",
     "calibration_hz": 20.0,
-    "stream_hz": 20.0,
+    "stream_hz": 50.0,
     "service_timeout_ms": 5,
     "mounting_position_m": [
       0.01682,
@@ -35,7 +35,7 @@
   "servos": {
     "device": "/dev/ttyACM0",
     "baudrate": 115200,
-    "read_timeout_ms": 50,
+    "read_timeout_ms": 10,
     "write_timeout_ms": 100,
     "low_latency": true,
     "joints": [

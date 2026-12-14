@@ -47,7 +47,7 @@ class ImuConfig:
     advert_timeout_ms: int = 5000
     mode: ImuMode = "6dof"
     calibration_hz: float = 20.0
-    stream_hz: float = 20.0
+    stream_hz: float = 50.0
     service_timeout_ms: int = 5
     mounting_position_m: Vec3 = (0.01682, 0.0, 0.0)
     sensor_axes_in_body: tuple[str, str, str] | None = ARGO_IMU_AXES
@@ -185,7 +185,7 @@ class ServoBusConfig:
 
     device: str = "/dev/ttyACM0"
     baudrate: int = 115200
-    read_timeout_ms: int = 50
+    read_timeout_ms: int = 10
     write_timeout_ms: int = 100
     low_latency: bool = True
     joints: list[JointSpec] = field(default_factory=default_argo_joints)

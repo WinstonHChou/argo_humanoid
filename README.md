@@ -220,6 +220,11 @@ uv run argo-setup robot benchmark --duration 5 --target-hz 50
 uv run argo-setup robot command --crouch
 uv run argo-setup robot command --crouch --execute --enable-torque --time-ms 800
 uv run argo-setup robot command --home --set right_ankle_pitch=-10 --set left_ankle_pitch=-10 --execute
+
+# 4. Actuator System-ID (closed-loop timing, step & multi-frequency sine response -> Isaac Lab JSON report)
+uv run argo-setup robot sysid                             # preview safe per-joint test plan (dry run)
+uv run argo-setup robot sysid --leg right --execute       # fast 1-leg SysID (support robot with feet clear!)
+uv run argo-setup robot sysid --execute                   # full 10-DOF SysID -> configs/calibration/actuator_sysid.json
 ```
 
 Python usage inside a policy loop:
@@ -255,10 +260,10 @@ uv run argo-setup servo verify --mock
 uv run argo-setup robot state --mock --once
 uv run argo-setup robot benchmark --mock --duration 0.2
 uv run argo-setup robot command --mock --crouch
+uv run argo-setup robot sysid --mock --leg right
 ```
 
 ---
 
 ## Next Physical Setup Phases
-- **Actuator System-ID:** Measure real bus round-trip latency, step response, and torque/speed tracking on Jetson (`argo-setup robot benchmark`) to tune sim-to-real actuator dynamics in `externals/argo_humanoid_rl`.
-- **RL Policy Runner:** Load an exported TorchScript/ONNX locomotion policy from `externals/argo_humanoid_rl` on top of `ArgoRobotInterface` (`obs.to_policy_vector()` → `send_joint_targets_rad()`).
+- **RL Policy Runner:** Load an exported TorchScript/ONNX locomotion policy from `externals/argo_humanoid_rl` on top of `ArgoRobotInterface` (`obs.to_policy_vector()` → `send_joint_targets_rad()`) using the actuator parameters identified by `argo-setup robot sysid`.

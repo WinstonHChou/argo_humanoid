@@ -32,6 +32,7 @@ from .calibration.servos import (
     sync_usd_servo_limits,
     verify_servos,
 )
+from .calibration.sysid import SysIdConfig, run_actuator_sysid
 from .config import ImuConfig, RobotConfig, ServoBusConfig, default_config_path, load_robot_config
 from .imu import AccuracyLevel, create_imu
 from .math_utils import (
@@ -755,6 +756,61 @@ def _cmd_robot_command(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_robot_sysid(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+    if args.joints:
+        joints = tuple(args.joints)
+    elif args.leg == "right":
+        joints = tuple(j for j in USD_JOINT_ORDER if j.startswith("right_"))
+    elif args.leg == "left":
+        joints = tuple(j for j in USD_JOINT_ORDER if j.startswith("left_"))
+    else:
+        joints = USD_JOINT_ORDER
+
+    sysid_cfg = SysIdConfig(
+        joints=joints,
+        base_pose=args.base_pose,
+        step_deg=float(args.step_deg),
+        ankle_step_deg=float(args.ankle_step_deg),
+        sine_deg=float(args.sine_deg),
+        ankle_sine_deg=float(args.ankle_sine_deg),
+        sine_freqs_hz=tuple(float(f) for f in args.freqs),
+        control_hz=float(args.control_hz),
+        command_time_ms=int(args.command_time_ms),
+        step_hold_s=float(args.step_hold_s),
+        sine_cycles=float(args.sine_cycles),
+        min_sine_duration_s=float(args.min_sine_duration_s),
+        bus_probe_duration_s=float(args.bus_probe_s),
+        margin_deg=float(args.margin_deg),
+        settle_time_ms=int(args.settle_time_ms),
+        include_traces=not args.no_traces,
+    )
+
+    report_path: Path | None = None
+    if args.execute and not args.no_save:
+        report_path = (
+            Path(args.save_report)
+            if args.save_report
+            else Path(eff_cfg.calibration_dir) / "actuator_sysid.json"
+        )
+
+    safety = SafetyConfig(disable_torque_on_exit=bool(args.execute))
+    with ArgoRobotInterface(
+        eff_cfg,
+        mock=args.mock,
+        simulate_servos=args.simulate,
+        safety=safety,
+        imu_hz=args.imu_hz,
+    ) as robot:
+        res = run_actuator_sysid(
+            robot,
+            sysid_cfg,
+            execute=args.execute,
+            save_report=report_path,
+        )
+    return 130 if res.aborted else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -1206,6 +1262,73 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable torque on all servos before exiting",
     )
     p_rcmd.set_defaults(handler=_cmd_robot_command)
+
+    p_rsysid = rob_sub.add_parser(
+        "sysid",
+        help="Run actuator system identification (closed-loop timing, step & sine response) for Isaac Lab",
+    )
+    _add_robot_hw_args(p_rsysid)
+    p_rsysid.add_argument(
+        "--leg",
+        choices=("both", "right", "left"),
+        default="both",
+        help="Which leg(s) to test when --joints is not specified (default: both)",
+    )
+    p_rsysid.add_argument(
+        "--joints",
+        nargs="+",
+        metavar="USD_JOINT",
+        help="Optional explicit subset of USD joints (e.g. right_hip_pitch right_knee_pitch right_ankle_pitch)",
+    )
+    p_rsysid.add_argument(
+        "--base-pose",
+        choices=("home", "crouch"),
+        default="home",
+        help="Nominal base pose around which joints are tested (default: home)",
+    )
+    p_rsysid.add_argument("--step-deg", type=float, default=15.0, help="Direct-drive step amplitude in deg (default: 15.0)")
+    p_rsysid.add_argument("--ankle-step-deg", type=float, default=10.0, help="Ankle step amplitude in deg (default: 10.0)")
+    p_rsysid.add_argument("--sine-deg", type=float, default=12.0, help="Direct-drive sine amplitude in deg (default: 12.0)")
+    p_rsysid.add_argument("--ankle-sine-deg", type=float, default=8.0, help="Ankle sine amplitude in deg (default: 8.0)")
+    p_rsysid.add_argument(
+        "--freqs",
+        nargs="+",
+        type=float,
+        default=[0.5, 1.0, 2.0, 3.0],
+        help="Sine tracking test frequencies in Hz (default: 0.5 1.0 2.0 3.0)",
+    )
+    p_rsysid.add_argument("--control-hz", type=float, default=30.0, help="Closed-loop sine control rate in Hz (default: 30.0)")
+    p_rsysid.add_argument(
+        "--command-time-ms",
+        type=int,
+        default=0,
+        help="Hiwonder move duration in ms during step/sine commands (default: 0 = max speed)",
+    )
+    p_rsysid.add_argument("--step-hold-s", type=float, default=0.7, help="Hold & sample duration per step edge in s (default: 0.7)")
+    p_rsysid.add_argument("--sine-cycles", type=float, default=3.0, help="Minimum sine cycles per frequency (default: 3.0)")
+    p_rsysid.add_argument(
+        "--min-sine-duration-s",
+        type=float,
+        default=1.5,
+        help="Minimum sine test duration per frequency in s (default: 1.5)",
+    )
+    p_rsysid.add_argument(
+        "--bus-probe-s",
+        type=float,
+        default=1.0,
+        help="Stationary closed-loop Read+IK+Write bus probe duration in s (default: 1.0)",
+    )
+    p_rsysid.add_argument("--margin-deg", type=float, default=3.0, help="Safety margin inside USD ∩ HW limits in deg (default: 3.0)")
+    p_rsysid.add_argument("--settle-time-ms", type=int, default=600, help="Smooth transition duration between poses in ms (default: 600)")
+    p_rsysid.add_argument("--no-traces", action="store_true", help="Omit raw time-series traces from saved JSON report")
+    p_rsysid.add_argument("--save-report", help="Path for JSON SysID report (default: configs/calibration/actuator_sysid.json)")
+    p_rsysid.add_argument("--no-save", action="store_true", help="Do not write a JSON report file on --execute")
+    p_rsysid.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually enable torque and run SysID sweeps (dry-run by default; support robot with feet clear!)",
+    )
+    p_rsysid.set_defaults(handler=_cmd_robot_sysid)
 
     return parser
 

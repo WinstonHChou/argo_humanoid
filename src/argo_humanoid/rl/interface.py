@@ -525,19 +525,25 @@ class ArgoRobotInterface:
         r = float(roll_rad)
         clamped = False
 
-        # First clamp to USD ankle limits if configured
+        # First check/clamp against USD ankle limits if configured
         p_lim = self._usd_limits_rad.get(f"{leg}_ankle_pitch")
         r_lim = self._usd_limits_rad.get(f"{leg}_ankle_roll")
-        if clamp and p_lim is not None:
-            p_clamped = max(p_lim[0], min(p_lim[1], p))
-            if abs(p_clamped - p) > 1e-9:
-                clamped = True
-                p = p_clamped
-        if clamp and r_lim is not None:
-            r_clamped = max(r_lim[0], min(r_lim[1], r))
-            if abs(r_clamped - r) > 1e-9:
-                clamped = True
-                r = r_clamped
+        if p_lim is not None and (p < p_lim[0] - 1e-6 or p > p_lim[1] + 1e-6):
+            if not clamp:
+                raise ValueError(
+                    f"{leg}_ankle_pitch target {math.degrees(p):.2f}° outside USD limits "
+                    f"[{math.degrees(p_lim[0]):.1f}, {math.degrees(p_lim[1]):.1f}]°"
+                )
+            p = max(p_lim[0], min(p_lim[1], p))
+            clamped = True
+        if r_lim is not None and (r < r_lim[0] - 1e-6 or r > r_lim[1] + 1e-6):
+            if not clamp:
+                raise ValueError(
+                    f"{leg}_ankle_roll target {math.degrees(r):.2f}° outside USD limits "
+                    f"[{math.degrees(r_lim[0]):.1f}, {math.degrees(r_lim[1]):.1f}]°"
+                )
+            r = max(r_lim[0], min(r_lim[1], r))
+            clamped = True
 
         def _valid_ik(pv: float, rv: float) -> tuple[float, float] | None:
             res = self._ankle_kin.try_inverse_kinematics_rad(pv, rv)
@@ -605,11 +611,14 @@ class ArgoRobotInterface:
             was_clamped = False
 
             usd_lim = self._usd_limits_rad.get(usd_name)
-            if do_clamp and usd_lim is not None:
-                c_rad = max(usd_lim[0], min(usd_lim[1], eff_rad))
-                if abs(c_rad - eff_rad) > 1e-9:
-                    eff_rad = c_rad
-                    was_clamped = True
+            if usd_lim is not None and (eff_rad < usd_lim[0] - 1e-6 or eff_rad > usd_lim[1] + 1e-6):
+                if not do_clamp:
+                    raise ValueError(
+                        f"Joint {usd_name!r} target {math.degrees(req):.2f}° outside USD limits "
+                        f"[{math.degrees(usd_lim[0]):.1f}, {math.degrees(usd_lim[1]):.1f}]°"
+                    )
+                eff_rad = max(usd_lim[0], min(usd_lim[1], eff_rad))
+                was_clamped = True
 
             raw_deg = j_spec.home_deg + usd_sign * math.degrees(eff_rad)
             s_lo, s_hi = self._servo_limits_deg[j_spec.servo_id]
