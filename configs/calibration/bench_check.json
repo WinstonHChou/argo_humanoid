@@ -1,0 +1,280 @@
+{
+  "timestamp_utc": "2026-12-14T02:41:50+00:00",
+  "mode": "read_only",
+  "pose": "none",
+  "executed": false,
+  "aborted": false,
+  "config": {
+    "duration_s": 5.0,
+    "sample_hz": 30.0,
+    "pose": "none",
+    "joint_overrides_rad": {},
+    "move_time_ms": 1200,
+    "settle_s": 0.5,
+    "baseline_duration_s": 1.5,
+    "stiffness_joint": null,
+    "load_kg": null,
+    "lever_m": null,
+    "two_stage_load": true,
+    "vel_ema_alpha": 0.35
+  },
+  "imu": {
+    "samples": 151,
+    "elapsed_s": 5.017328790999272,
+    "achieved_hz": 30.095695596207122,
+    "unique_imu_frames": 151,
+    "unique_frame_ratio": 1.0,
+    "unique_imu_hz": 29.939960947213137,
+    "gyro_rad_s": {
+      "mean": [
+        0.0,
+        -1.2934602649006623e-05,
+        -2.5869205298013245e-05
+      ],
+      "std": [
+        0.0007479899279346392,
+        0.0009160049012599083,
+        0.0005518170929109551
+      ],
+      "max_axis_std": 0.0009160049012599083,
+      "rms_axis_std": 0.0007534489620964248
+    },
+    "projected_gravity": {
+      "mean": [
+        -0.009024560386580137,
+        0.08000412779603754,
+        -0.9967536418717533
+      ],
+      "std": [
+        0.0002554653184944559,
+        9.71360417343635e-05,
+        7.612717575077359e-06
+      ],
+      "max_axis_std": 0.0002554653184944559,
+      "rms_axis_std": 0.0001578563619520097
+    },
+    "lin_acc_m_s2": {
+      "mean": [
+        0.09007657284768211,
+        -0.7784043874172185,
+        9.698106374172186
+      ],
+      "std": [
+        0.012957385426581675,
+        0.010185592377499404,
+        0.009454711938978459
+      ],
+      "max_axis_std": 0.012957385426581675,
+      "rms_axis_std": 0.010970136842395159
+    },
+    "rpy_deg_mean": [
+      -4.588990443727353,
+      -0.5170762577055668,
+      0.028135012374564512
+    ],
+    "rpy_deg_std": [
+      0.0055812121463308115,
+      0.014637679683676042,
+      0.004448311838400509
+    ],
+    "tilt_deg_mean": 4.617991272514757,
+    "tilt_deg_std": 0.005416531378429776,
+    "imu_age_ms_mean": 10.294112688741722,
+    "imu_age_ms_p50": 10.145347,
+    "imu_age_ms_p95": 18.8087415,
+    "imu_age_ms_max": 20.266788,
+    "imu_to_servo_mid_skew_ms_mean": 1.4536986158940397,
+    "imu_to_servo_mid_skew_ms_p50": 1.298266,
+    "imu_to_servo_mid_skew_ms_p95": 10.0028465,
+    "imu_to_servo_mid_skew_ms_min": -8.209508999999999,
+    "imu_to_servo_mid_skew_ms_max": 11.64789,
+    "mean_servo_read_ms": 17.004367675471205
+  },
+  "joint_vel_noise": {
+    "ema_alpha": 0.35,
+    "direct_raw_std_mean_rad_s": 0.04463148734563649,
+    "direct_raw_std_max_rad_s": 0.08119929534742397,
+    "ankle_raw_std_mean_rad_s": 0.02919157554383143,
+    "ankle_raw_std_max_rad_s": 0.03585712646718077,
+    "direct_ema_std_mean_rad_s": 0.012458639058225142,
+    "direct_ema_std_max_rad_s": 0.023212942563692582,
+    "ankle_ema_std_mean_rad_s": 0.008225419393708468,
+    "ankle_ema_std_max_rad_s": 0.009843301066394314,
+    "per_joint_raw_std_rad_s": {
+      "right_hip_pitch": 0.02520472035607238,
+      "right_hip_roll": 0.08119929534742397,
+      "right_knee_pitch": 0.07913666206654763,
+      "right_ankle_pitch": 0.03101448039895618,
+      "right_ankle_roll": 0.03585712646718077,
+      "left_hip_pitch": 0.04122012278308071,
+      "left_hip_roll": 0.0,
+      "left_knee_pitch": 0.04102812352069423,
+      "left_ankle_pitch": 0.022833846851691396,
+      "left_ankle_roll": 0.027060848457497375
+    },
+    "per_joint_ema_std_rad_s": {
+      "right_hip_pitch": 0.006830706132680327,
+      "right_hip_roll": 0.023212942563692582,
+      "right_knee_pitch": 0.021625943162288948,
+      "right_ankle_pitch": 0.009087085609711408,
+      "right_ankle_roll": 0.009843301066394314,
+      "left_hip_pitch": 0.011631135120725156,
+      "left_hip_roll": 0.0,
+      "left_knee_pitch": 0.011451107369963848,
+      "left_ankle_pitch": 0.006304226427068165,
+      "left_ankle_roll": 0.007667064471659985
+    }
+  },
+  "joints": [
+    {
+      "joint_name": "right_hip_pitch",
+      "commanded_deg": null,
+      "measured_mean_deg": 0.23523717210782286,
+      "measured_std_deg": 0.033603039595327525,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "right_hip_roll",
+      "commanded_deg": null,
+      "measured_mean_deg": 0.1557602029762521,
+      "measured_std_deg": 0.11492757564815277,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "right_knee_pitch",
+      "commanded_deg": null,
+      "measured_mean_deg": 0.6611937971304584,
+      "measured_std_deg": 0.10356823153715992,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "right_ankle_pitch",
+      "commanded_deg": null,
+      "measured_mean_deg": -0.13336122347224771,
+      "measured_std_deg": 0.045105156200725326,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "right_ankle_roll",
+      "commanded_deg": null,
+      "measured_mean_deg": -0.03484479522764324,
+      "measured_std_deg": 0.04917547678504078,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "left_hip_pitch",
+      "commanded_deg": null,
+      "measured_mean_deg": 0.007946848079858237,
+      "measured_std_deg": 0.058244432308468354,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "left_hip_roll",
+      "commanded_deg": null,
+      "measured_mean_deg": -0.2400054931640625,
+      "measured_std_deg": 0.0,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "left_knee_pitch",
+      "commanded_deg": null,
+      "measured_mean_deg": 0.7343057291397196,
+      "measured_std_deg": 0.0570083799876207,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "left_ankle_pitch",
+      "commanded_deg": null,
+      "measured_mean_deg": 0.15901010400215532,
+      "measured_std_deg": 0.03250895137011062,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    },
+    {
+      "joint_name": "left_ankle_roll",
+      "commanded_deg": null,
+      "measured_mean_deg": -0.1856074347741482,
+      "measured_std_deg": 0.03783349831408589,
+      "sag_deg": null,
+      "sag_rad": null,
+      "unloaded_mean_deg": null,
+      "net_deflection_deg": null,
+      "net_deflection_rad": null
+    }
+  ],
+  "stiffness": null,
+  "power_unloaded": {
+    "label": "read_only",
+    "valid_servos": 10,
+    "vin_mv_min": 12070,
+    "vin_mv_mean": 12160.5,
+    "vin_mv_max": 12220,
+    "temp_c_min": 31,
+    "temp_c_max": 34,
+    "per_servo_vin_mv": {
+      "11": 12220,
+      "12": 12070,
+      "13": 12220,
+      "14": 12145,
+      "15": 12220,
+      "21": 12187,
+      "22": 12203,
+      "23": 12112,
+      "24": 12090,
+      "25": 12138
+    },
+    "per_servo_temp_c": {
+      "11": 31,
+      "12": 31,
+      "13": 32,
+      "14": 31,
+      "15": 32,
+      "21": 31,
+      "22": 31,
+      "23": 34,
+      "24": 31,
+      "25": 31
+    }
+  },
+  "power_loaded": null,
+  "voltage_droop_mv": null,
+  "servo_read_drops": 0,
+  "imu_errors": 0,
+  "servo_errors": 0,
+  "notes": []
+}

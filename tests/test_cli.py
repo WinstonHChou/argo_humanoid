@@ -188,6 +188,33 @@ class TestCli(unittest.TestCase):
             )
             self.assertTrue(rep.exists())
 
+            bchk_ro = Path(td) / "bench_ro.json"
+            self.assertEqual(
+                main([
+                    "robot", "bench-check", "--mock",
+                    "--duration", "0.04", "--hz", "50",
+                    "--save-report", str(bchk_ro),
+                ]),
+                0,
+            )
+            self.assertTrue(bchk_ro.exists())
+            self.assertEqual(main(["robot", "bench-check", "--mock", "--pose", "crouch"]), 0)
+            bchk_act = Path(td) / "bench_act.json"
+            self.assertEqual(
+                main([
+                    "robot", "bench-check", "--mock",
+                    "--pose", "crouch",
+                    "--duration", "0.04", "--hz", "50",
+                    "--move-time-ms", "0", "--settle-s", "0", "--baseline-s", "0.03",
+                    "--stiffness-joint", "right_knee_pitch",
+                    "--load-kg", "0.5", "--lever-m", "0.15",
+                    "--execute", "--yes",
+                    "--save-report", str(bchk_act),
+                ]),
+                0,
+            )
+            self.assertTrue(bchk_act.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

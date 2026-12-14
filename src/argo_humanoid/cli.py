@@ -10,6 +10,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from .calibration.bench_check import BenchCheckConfig, run_bench_check
 from .calibration.imu import (
     apply_imu_tare,
     configure_imu_mounting,
@@ -811,6 +812,63 @@ def _cmd_robot_sysid(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 130 if res.aborted else 0
 
 
+def _cmd_robot_bench_check(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+
+    overrides_rad: dict[str, float] = {}
+    if args.set:
+        for item in args.set:
+            if "=" not in item:
+                raise ValueError(f"Expected JOINT=VALUE for --set, got {item!r}")
+            jname, raw_val = item.split("=", 1)
+            jname = jname.strip()
+            if jname not in USD_JOINT_ORDER:
+                raise ValueError(
+                    f"Unknown USD joint {jname!r}. Valid joints: {', '.join(USD_JOINT_ORDER)}"
+                )
+            v = float(raw_val)
+            overrides_rad[jname] = v if args.radians else math.radians(v)
+
+    bcfg = BenchCheckConfig(
+        duration_s=float(args.duration),
+        sample_hz=float(args.hz),
+        pose=args.pose,
+        joint_overrides_rad=overrides_rad,
+        move_time_ms=int(args.move_time_ms),
+        settle_s=float(args.settle_s),
+        baseline_duration_s=float(args.baseline_s),
+        stiffness_joint=args.stiffness_joint,
+        load_kg=float(args.load_kg) if args.load_kg is not None else None,
+        lever_m=float(args.lever_m) if args.lever_m is not None else None,
+        two_stage_load=not args.no_baseline,
+    )
+
+    report_path: Path | None = None
+    if not args.no_save and (args.execute or not bcfg.requests_actuation):
+        report_path = (
+            Path(args.save_report)
+            if args.save_report
+            else Path(eff_cfg.calibration_dir) / "bench_check.json"
+        )
+
+    safety = SafetyConfig(disable_torque_on_exit=bool(args.execute and not args.keep_torque))
+    with ArgoRobotInterface(
+        eff_cfg,
+        mock=args.mock,
+        simulate_servos=args.simulate,
+        safety=safety,
+        imu_hz=args.imu_hz,
+    ) as robot:
+        res = run_bench_check(
+            robot,
+            bcfg,
+            execute=args.execute,
+            yes=args.yes,
+            save_report=report_path,
+        )
+    return 130 if res.aborted else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -1329,6 +1387,63 @@ def build_parser() -> argparse.ArgumentParser:
         help="Actually enable torque and run SysID sweeps (dry-run by default; support robot with feet clear!)",
     )
     p_rsysid.set_defaults(handler=_cmd_robot_sysid)
+
+    p_rbchk = rob_sub.add_parser(
+        "bench-check",
+        help="Measure resting IMU noise & timestamp skew, loaded holding sag/k_p, and servo voltage droop",
+    )
+    _add_robot_hw_args(p_rbchk)
+    p_rbchk.add_argument("--duration", type=float, default=5.0, help="Sampling duration in seconds (default: 5.0)")
+    p_rbchk.add_argument("--hz", type=float, default=30.0, help="Sampling rate in Hz (default: 30.0)")
+    p_rbchk.add_argument(
+        "--pose",
+        choices=("none", "home", "crouch", "current"),
+        default="none",
+        help="Holding pose for loaded sag/voltage check (default: none = read-only resting check)",
+    )
+    p_rbchk.add_argument(
+        "--set",
+        nargs="+",
+        metavar="JOINT=VAL",
+        help="Override specific USD joints (degrees by default, or --radians), e.g. right_knee_pitch=30",
+    )
+    p_rbchk.add_argument("--radians", action="store_true", help="Interpret --set values as radians instead of degrees")
+    p_rbchk.add_argument("--move-time-ms", type=int, default=1200, help="Smooth move duration to pose in ms (default: 1200)")
+    p_rbchk.add_argument("--settle-s", type=float, default=0.5, help="Settle wait before sampling in s (default: 0.5)")
+    p_rbchk.add_argument(
+        "--baseline-s",
+        type=float,
+        default=1.5,
+        help="Unloaded holding baseline duration in s for two-stage k_p test (default: 1.5)",
+    )
+    p_rbchk.add_argument(
+        "--stiffness-joint",
+        help="USD joint name for static holding stiffness k_p = (m * g * L) / |Δq| estimate",
+    )
+    p_rbchk.add_argument("--load-kg", type=float, help="Applied test mass in kg (with --stiffness-joint & --lever-m)")
+    p_rbchk.add_argument("--lever-m", type=float, help="Moment arm from joint axis to load in meters")
+    p_rbchk.add_argument(
+        "--no-baseline",
+        action="store_true",
+        help="Skip two-stage unloaded baseline prompt and use direct q_cmd - q_meas for k_p",
+    )
+    p_rbchk.add_argument(
+        "--keep-torque",
+        action="store_true",
+        help="With --execute: keep servo torque ON after finishing (default turns torque OFF on exit)",
+    )
+    p_rbchk.add_argument("--yes", action="store_true", help="Non-interactive mode (skip load-application prompt)")
+    p_rbchk.add_argument(
+        "--save-report",
+        help="Path for JSON report (default: configs/calibration/bench_check.json)",
+    )
+    p_rbchk.add_argument("--no-save", action="store_true", help="Do not write a JSON report file")
+    p_rbchk.add_argument(
+        "--execute",
+        action="store_true",
+        help="Enable torque and hold target pose to measure loaded sag, stiffness, and voltage droop",
+    )
+    p_rbchk.set_defaults(handler=_cmd_robot_bench_check)
 
     return parser
 

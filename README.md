@@ -225,6 +225,11 @@ uv run argo-setup robot command --home --set right_ankle_pitch=-10 --set left_an
 uv run argo-setup robot sysid                             # preview safe per-joint test plan (dry run)
 uv run argo-setup robot sysid --leg right --execute       # fast 1-leg SysID (support robot with feet clear!)
 uv run argo-setup robot sysid --execute                   # full 10-DOF SysID -> configs/calibration/actuator_sysid.json
+
+# 5. Bench SysID check (resting IMU noise & timestamp skew, loaded holding sag/k_p, and Vin droop)
+uv run argo-setup robot bench-check                       # read-only resting IMU noise, skew & unloaded Vin
+uv run argo-setup robot bench-check --pose crouch --execute --duration 5   # loaded crouch sag & Vin droop
+uv run argo-setup robot bench-check --pose home --execute --stiffness-joint right_knee_pitch --load-kg 0.5 --lever-m 0.15
 ```
 
 Python usage inside a policy loop:

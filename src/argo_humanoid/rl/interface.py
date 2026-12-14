@@ -698,23 +698,7 @@ class ArgoRobotInterface:
         self._require_open()
         t0 = time.perf_counter()
 
-        # 1. Grab latest IMU snapshot (from background service thread or inline service)
-        if self._use_imu_thread:
-            with self._imu_lock:
-                imu_snap = self._latest_imu_snapshot
-                imu_err = self._imu_thread_error
-            if imu_err is not None:
-                if check_safety:
-                    self.emergency_stop()
-                raise RuntimeError(f"IMU background service error: {imu_err}") from imu_err
-            if imu_snap is None:
-                imu_snap = self._imu.snapshot(self._config.imu.mode)
-        else:
-            self._imu.service(timeout_ms=self._imu_service_timeout_ms)
-            imu_snap = self._imu.snapshot(self._config.imu.mode)
-        t1 = time.perf_counter()
-
-        # 2. Poll all 10 servo angles; hold last valid reading on transient single-packet drops
+        # 1. Poll all 10 servo angles; hold last valid reading on transient single-packet drops
         raw_angles = self._servos.read_angles_deg(poll_hardware=True)
         effective_angles: list[float] = []
         dropped_excess: list[tuple[int, int]] = []
@@ -735,6 +719,23 @@ class ArgoRobotInterface:
                     dropped_excess.append(
                         (self._bus_joints[idx].servo_id, self._consecutive_servo_drops[idx])
                     )
+        t1 = time.perf_counter()
+
+        # 2. Grab latest IMU snapshot AFTER the ~17 ms servo poll so IMU staleness and
+        #    IMU-to-servo midpoint timestamp skew are minimized.
+        if self._use_imu_thread:
+            with self._imu_lock:
+                imu_snap = self._latest_imu_snapshot
+                imu_err = self._imu_thread_error
+            if imu_err is not None:
+                if check_safety:
+                    self.emergency_stop()
+                raise RuntimeError(f"IMU background service error: {imu_err}") from imu_err
+            if imu_snap is None:
+                imu_snap = self._imu.snapshot(self._config.imu.mode)
+        else:
+            self._imu.service(timeout_ms=self._imu_service_timeout_ms)
+            imu_snap = self._imu.snapshot(self._config.imu.mode)
         t2 = time.perf_counter()
 
         # 3. Direct-drive mapping + warm-started ankle FK
@@ -770,8 +771,8 @@ class ArgoRobotInterface:
         )
         self._last_observation = obs
         self._last_timing = ObservationTiming(
-            imu_ms=(t1 - t0) * 1000.0,
-            servo_read_ms=(t2 - t1) * 1000.0,
+            imu_ms=(t2 - t1) * 1000.0,
+            servo_read_ms=(t1 - t0) * 1000.0,
             fk_ms=(t3 - t2) * 1000.0,
             total_ms=(t3 - t0) * 1000.0,
         )
