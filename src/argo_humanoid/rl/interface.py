@@ -24,6 +24,7 @@ import contextlib
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -250,6 +251,8 @@ class ArgoRobotInterface:
         self._imu_thread: threading.Thread | None = None
         self._latest_imu_snapshot: ImuSnapshot | None = None
         self._imu_thread_error: BaseException | None = None
+        self._imu_gyro_ring: deque[tuple[int, int, float, float, float]] = deque(maxlen=256)
+        self._last_recorded_gyro_key: tuple[int, int] | None = None
 
     @property
     def config(self) -> RobotConfig:
@@ -258,6 +261,10 @@ class ArgoRobotInterface:
     @property
     def imu(self) -> ImuBackend:
         return self._imu
+
+    @property
+    def imu_hz(self) -> float:
+        return self._imu_hz
 
     @property
     def servos(self) -> ServoBusBackend:
@@ -291,6 +298,25 @@ class ArgoRobotInterface:
     def servo_read_drops(self) -> int:
         return self._total_servo_read_drops
 
+    def _record_gyro_sample_locked(self, snap: ImuSnapshot) -> None:
+        gyr = snap.gyroscope
+        if gyr is None:
+            return
+        key = (int(gyr.host_timestamp_ns), int(gyr.sequence))
+        if key == self._last_recorded_gyro_key:
+            return
+        self._last_recorded_gyro_key = key
+        self._imu_gyro_ring.append(
+            (key[0], key[1], float(gyr.value[0]), float(gyr.value[1]), float(gyr.value[2]))
+        )
+
+    def drain_imu_gyro_samples(self) -> list[tuple[int, int, float, float, float]]:
+        """Return and clear native-rate IMU gyro samples ``(ts_ns, seq, wx, wy, wz)``."""
+        with self._imu_lock:
+            samples = list(self._imu_gyro_ring)
+            self._imu_gyro_ring.clear()
+        return samples
+
     def _imu_service_loop(self) -> None:
         """Continuously drain BNO085 HINTN so SHTP continuation deadlines never expire."""
         mode = self._config.imu.mode
@@ -307,6 +333,7 @@ class ArgoRobotInterface:
                 break
             with self._imu_lock:
                 self._latest_imu_snapshot = snap
+                self._record_gyro_sample_locked(snap)
 
     def _start_imu_thread(self) -> None:
         if not self._use_imu_thread or self._imu_thread is not None:
@@ -353,6 +380,8 @@ class ArgoRobotInterface:
         with self._imu_lock:
             self._latest_imu_snapshot = None
             self._imu_thread_error = None
+            self._imu_gyro_ring.clear()
+            self._last_recorded_gyro_key = None
 
         try:
             # 1. Open and inspect all 10 servos BEFORE starting IMU streaming
@@ -710,6 +739,13 @@ class ArgoRobotInterface:
                 "(emergency STOP sent and torque DISABLED)."
             )
 
+    def reset_velocity_estimator(self) -> None:
+        """Clear previous joint samples so the next ``read_observation`` reports zero velocity."""
+        n = len(self._joint_names)
+        self._prev_joint_ts_ns = [None] * n
+        self._prev_joint_pos_rad = [None] * n
+        self._filtered_vel_rad_s = (0.0,) * n
+
     def read_observation(self, *, check_safety: bool = False) -> PhysicalObservation:
         """Poll IMU + 10 servos, compute USD joint positions/velocities, and return observation."""
         self._require_open()
@@ -756,6 +792,8 @@ class ArgoRobotInterface:
         else:
             self._imu.service(timeout_ms=self._imu_service_timeout_ms)
             imu_snap = self._imu.snapshot(self._config.imu.mode)
+            with self._imu_lock:
+                self._record_gyro_sample_locked(imu_snap)
         t2 = time.perf_counter()
 
         # 3. Direct-drive mapping + warm-started ankle FK + drop-safe per-joint dq/dt

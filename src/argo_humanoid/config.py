@@ -187,8 +187,15 @@ class ServoBusConfig:
     baudrate: int = 115200
     read_timeout_ms: int = 10
     write_timeout_ms: int = 100
+    max_retries: int = 0
     low_latency: bool = True
     joints: list[JointSpec] = field(default_factory=default_argo_joints)
+
+    def __post_init__(self) -> None:
+        if self.read_timeout_ms <= 0:
+            raise ValueError(f"read_timeout_ms must be > 0, got {self.read_timeout_ms}")
+        if self.max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {self.max_retries}")
 
     @property
     def servo_ids(self) -> list[int]:

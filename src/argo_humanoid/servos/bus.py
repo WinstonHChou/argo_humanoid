@@ -107,6 +107,10 @@ class HiwonderServoBus:
                 write_timeout_ms=self._config.write_timeout_ms,
                 low_latency=self._config.low_latency,
             )
+            if self._config.max_retries > 0:
+                bus_cfg = self._bus.config
+                bus_cfg.max_retries = int(self._config.max_retries)
+                self._bus.update_config(bus_cfg)
         self._servos = [hb.Servo(self._bus, j.servo_id) for j in self._config.joints]
         self._servo_by_id = {
             j.servo_id: srv for j, srv in zip(self._config.joints, self._servos, strict=True)

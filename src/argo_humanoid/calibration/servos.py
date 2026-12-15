@@ -88,6 +88,41 @@ class ServoMonitorSummary:
 
 
 @dataclass
+class ServoCommsDiagnosisReport:
+    """Result of read-only USB CDC-ACM, host timer, and bus-soak communication diagnosis."""
+
+    passed: bool
+    device: str
+    baudrate: int
+    read_timeout_ms: int
+    adapter_hint: str
+    sysfs_info: dict[str, str]
+    host_sleep_p95_overshoot_ms: float
+    host_sleep_max_overshoot_ms: float
+    polls: int
+    elapsed_s: float
+    poll_p50_ms: float | None
+    poll_p95_ms: float | None
+    poll_p99_ms: float | None
+    poll_max_ms: float | None
+    timeouts: int
+    checksum_errors: int
+    io_errors: int
+    echo_drops: int
+    drops_by_id: dict[str, int]
+    max_drops_in_poll: int
+    correlated_polls_ge3: int
+    severe_polls_gt50ms: int
+    initial_min_vin_mv: int | None
+    initial_max_vin_mv: int | None
+    final_min_vin_mv: int | None
+    final_max_vin_mv: int | None
+    max_temp_c: int | None
+    torque_enabled_ids: list[int]
+    burst_events: list[dict[str, object]] = field(default_factory=list)
+
+
+@dataclass
 class ServoPoseResult:
     """Plan and execution result for ``command_servo_pose``."""
 
@@ -469,6 +504,374 @@ def monitor_servos(
         max_vin_mv=max_vin,
         max_temp_c=max_temp,
         stats=bus.stats(),
+    )
+
+
+def _read_sysfs_text(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        return text if text else None
+    except OSError:
+        return None
+
+
+def _inspect_linux_serial_device(device_path: str) -> dict[str, str]:
+    """Collect best-effort Linux USB CDC-ACM / serial sysfs diagnostics (read-only)."""
+    info: dict[str, str] = {}
+    usbcore_auto = _read_sysfs_text(Path("/sys/module/usbcore/parameters/autosuspend"))
+    if usbcore_auto is not None:
+        info["usbcore_autosuspend_s"] = usbcore_auto
+
+    dev = Path(device_path)
+    tty_name = dev.name
+    if dev.exists():
+        with contextlib.suppress(OSError):
+            resolved = dev.resolve()
+            info["resolved_device"] = str(resolved)
+            tty_name = resolved.name
+
+    tty_sys = Path("/sys/class/tty") / tty_name / "device"
+    if not tty_sys.exists():
+        return info
+
+    try:
+        iface_dir = tty_sys.resolve()
+    except OSError:
+        return info
+
+    info["sysfs_interface"] = iface_dir.name
+    driver_link = iface_dir / "driver"
+    if driver_link.is_symlink():
+        with contextlib.suppress(OSError):
+            info["driver"] = driver_link.resolve().name
+
+    # Walk parent directories to find the owning USB device (has idVendor / idProduct)
+    usb_dir: Path | None = None
+    for candidate in (iface_dir, *iface_dir.parents):
+        if (candidate / "idVendor").exists() and (candidate / "idProduct").exists():
+            usb_dir = candidate
+            break
+
+    if usb_dir is not None:
+        info["usb_bus_path"] = usb_dir.name
+        for attr, key in (
+            ("idVendor", "usb_vid"),
+            ("idProduct", "usb_pid"),
+            ("manufacturer", "usb_manufacturer"),
+            ("product", "usb_product"),
+            ("speed", "usb_speed_mbps"),
+            ("bMaxPower", "usb_max_power"),
+            ("power/control", "usb_power_control"),
+            ("power/autosuspend_delay_ms", "usb_autosuspend_delay_ms"),
+            ("power/runtime_status", "usb_runtime_status"),
+        ):
+            val = _read_sysfs_text(usb_dir / attr)
+            if val is not None:
+                info[key] = val
+
+    return info
+
+
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    idx = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = math.floor(idx)
+    hi = min(len(sorted_vals) - 1, math.ceil(idx))
+    frac = idx - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def _measure_host_sleep_jitter_ms(samples: int = 30, interval_ms: float = 10.0) -> tuple[float, float]:
+    """Measure Linux scheduler overshoot on short sleeps to separate host stalls from bus stalls."""
+    if samples <= 0:
+        return (0.0, 0.0)
+    interval_s = interval_ms / 1000.0
+    overshoots: list[float] = []
+    for _ in range(samples):
+        t0 = time.monotonic()
+        time.sleep(interval_s)
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        overshoots.append(max(0.0, dt_ms - interval_ms))
+    overshoots.sort()
+    p95 = _percentile(overshoots, 95.0) or 0.0
+    return (p95, overshoots[-1])
+
+
+def diagnose_servo_bus(
+    bus: ServoBusBackend,
+    *,
+    duration_s: float = 60.0,
+    hz: float = 30.0,
+    jitter_samples: int = 30,
+    out: TextIO = sys.stdout,
+) -> ServoCommsDiagnosisReport:
+    """Read-only USB CDC-ACM, host timer, and high-rate servo bus soak diagnostic.
+
+    Never enables torque or sends any motion commands. Run with torque OFF to separate
+    USB CDC-ACM / cable / BusLinker / host issues from motor-load / power-rail issues.
+    """
+    cfg = bus.config
+    hint = bus.last_hint()
+    sysfs_info = _inspect_linux_serial_device(cfg.device)
+
+    print("=== Argo Servo Communication Diagnosis (read-only) ===", file=out)
+    print(
+        f"Bus:        {cfg.device} @ {cfg.baudrate} baud "
+        f"(read_timeout={cfg.read_timeout_ms} ms, max_retries={cfg.max_retries}, "
+        f"low_latency={cfg.low_latency})",
+        file=out,
+    )
+    if hint:
+        print(f"Adapter:    {hint}", file=out)
+    if sysfs_info:
+        vid_pid = (
+            f"{sysfs_info.get('usb_vid', '?')}:{sysfs_info.get('usb_pid', '?')}"
+            if "usb_vid" in sysfs_info
+            else "n/a"
+        )
+        print(
+            f"USB sysfs:  driver={sysfs_info.get('driver', 'n/a')}  vid:pid={vid_pid}  "
+            f"speed={sysfs_info.get('usb_speed_mbps', 'n/a')} Mbps  "
+            f"power/control={sysfs_info.get('usb_power_control', 'n/a')}  "
+            f"autosuspend_ms={sysfs_info.get('usb_autosuspend_delay_ms', 'n/a')}  "
+            f"usbcore.autosuspend={sysfs_info.get('usbcore_autosuspend_s', 'n/a')}",
+            file=out,
+        )
+        if "usb_product" in sysfs_info or "usb_manufacturer" in sysfs_info:
+            print(
+                f"USB device: {sysfs_info.get('usb_manufacturer', '')} "
+                f"{sysfs_info.get('usb_product', '')} ({sysfs_info.get('usb_bus_path', '')})".strip(),
+                file=out,
+            )
+        if sysfs_info.get("usb_power_control") == "auto":
+            print(
+                "  [WARN] USB power/control is 'auto' (autosuspend enabled on this USB device).",
+                file=out,
+            )
+
+    p95_jit, max_jit = _measure_host_sleep_jitter_ms(samples=jitter_samples, interval_ms=10.0)
+    print(
+        f"Host timer: 10 ms sleep overshoot p95={p95_jit:.2f} ms, max={max_jit:.2f} ms "
+        f"({jitter_samples} samples)",
+        file=out,
+    )
+
+    init_snaps = bus.inspect_all()
+    torque_on_ids = [s.servo_id for s in init_snaps if s.online and s.torque_enabled]
+    init_vins = [s.vin_mv for s in init_snaps if s.online and s.vin_mv > 0]
+    init_temps = [s.temp_c for s in init_snaps if s.online and s.temp_c > 0]
+    init_min_vin = min(init_vins) if init_vins else None
+    init_max_vin = max(init_vins) if init_vins else None
+    max_temp: int | None = max(init_temps) if init_temps else None
+    online_count = sum(1 for s in init_snaps if s.online)
+    print(
+        f"Initial:    {online_count}/{len(init_snaps)} online, "
+        f"Vin={f'{init_min_vin / 1000.0:.2f}..{init_max_vin / 1000.0:.2f} V' if init_min_vin is not None and init_max_vin is not None else 'N/A'}, "
+        f"Tmax={f'{max_temp} C' if max_temp is not None else 'N/A'}, "
+        f"torque_ON_ids={torque_on_ids}",
+        file=out,
+    )
+    if torque_on_ids:
+        print(
+            "  [NOTE] Some servos have torque ON; run with torque OFF to isolate USB/BusLinker from motor load.",
+            file=out,
+        )
+
+    print(
+        f"\nStarting read-only {hz:.1f} Hz bus soak for {duration_s:.1f} s "
+        "(same 10-servo read_angles path as 30 Hz RL loop; Ctrl+C to stop)...",
+        file=out,
+        flush=True,
+    )
+
+    period_s = 1.0 / max(1.0, hz)
+    drops_by_id: dict[str, int] = {str(j.servo_id): 0 for j in cfg.joints}
+    poll_times_ms: list[float] = []
+    burst_events: list[dict[str, object]] = []
+    max_drops_in_poll = 0
+    correlated_polls_ge3 = 0
+    severe_polls_gt50ms = 0
+    polls = 0
+
+    s0 = bus.stats()
+    prev_s = s0
+    start_t = time.monotonic()
+    next_progress_t = start_t + 10.0
+
+    try:
+        while True:
+            loop_t0 = time.monotonic()
+            elapsed = loop_t0 - start_t
+            if elapsed >= duration_s:
+                break
+
+            t_read0 = time.monotonic()
+            angles = bus.read_angles_deg(poll_hardware=True)
+            poll_ms = (time.monotonic() - t_read0) * 1000.0
+            cur_s = bus.stats()
+
+            polls += 1
+            poll_times_ms.append(poll_ms)
+
+            failed_ids = [
+                j.servo_id
+                for j, a in zip(cfg.joints, angles, strict=True)
+                if not math.isfinite(a)
+            ]
+            n_drops = len(failed_ids)
+            for sid in failed_ids:
+                drops_by_id[str(sid)] += 1
+            if n_drops > max_drops_in_poll:
+                max_drops_in_poll = n_drops
+            if n_drops >= 3:
+                correlated_polls_ge3 += 1
+            if poll_ms > 50.0:
+                severe_polls_gt50ms += 1
+
+            d_to = cur_s.timeouts - prev_s.timeouts
+            d_cs = cur_s.checksum_errors - prev_s.checksum_errors
+            d_io = cur_s.io_errors - prev_s.io_errors
+            d_ec = cur_s.echo_drops - prev_s.echo_drops
+            prev_s = cur_s
+
+            if n_drops >= 3 or poll_ms > 50.0:
+                telem = bus.read_telemetry()
+                vin_map = {t.servo_id: t.vin_mv for t in telem if t.valid and t.vin_mv > 0}
+                for t in telem:
+                    if t.valid and t.temp_c > 0:
+                        max_temp = t.temp_c if max_temp is None else max(max_temp, t.temp_c)
+                vin_summary = (
+                    f"{min(vin_map.values()) / 1000.0:.2f}..{max(vin_map.values()) / 1000.0:.2f} V"
+                    if vin_map
+                    else "N/A"
+                )
+                print(
+                    f"  [BURST] t={elapsed:6.2f}s poll={polls} read={poll_ms:6.2f} ms "
+                    f"drops={n_drops} ids={failed_ids} "
+                    f"(d_to={d_to}, d_csum={d_cs}, d_io={d_io}, d_echo={d_ec}) "
+                    f"post_Vin={vin_summary}",
+                    file=out,
+                    flush=True,
+                )
+                burst_events.append(
+                    {
+                        "elapsed_s": round(elapsed, 3),
+                        "poll": polls,
+                        "poll_ms": round(poll_ms, 3),
+                        "failed_ids": failed_ids,
+                        "d_timeouts": d_to,
+                        "d_checksum_errors": d_cs,
+                        "d_io_errors": d_io,
+                        "d_echo_drops": d_ec,
+                        "post_vin_mv": vin_map,
+                    }
+                )
+                prev_s = bus.stats()
+            elif loop_t0 >= next_progress_t and duration_s >= 20.0:
+                next_progress_t = loop_t0 + 10.0
+                total_drops = sum(drops_by_id.values())
+                print(
+                    f"  t={elapsed:5.1f}s/{duration_s:.0f}s  polls={polls}  "
+                    f"drops={total_drops}  corr>=3={correlated_polls_ge3}  >50ms={severe_polls_gt50ms}",
+                    file=out,
+                    flush=True,
+                )
+
+            sleep_s = period_s - (time.monotonic() - loop_t0)
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+    except KeyboardInterrupt:
+        print("\nDiagnosis interrupted by user.", file=out)
+
+    elapsed_s = time.monotonic() - start_t
+    s1 = bus.stats()
+    timeouts = s1.timeouts - s0.timeouts
+    checksum_errors = s1.checksum_errors - s0.checksum_errors
+    io_errors = s1.io_errors - s0.io_errors
+    echo_drops = s1.echo_drops - s0.echo_drops
+
+    final_telem = bus.read_telemetry()
+    final_vins = [t.vin_mv for t in final_telem if t.valid and t.vin_mv > 0]
+    final_temps = [t.temp_c for t in final_telem if t.valid and t.temp_c > 0]
+    final_min_vin = min(final_vins) if final_vins else None
+    final_max_vin = max(final_vins) if final_vins else None
+    if final_temps:
+        hi_t = max(final_temps)
+        max_temp = hi_t if max_temp is None else max(max_temp, hi_t)
+
+    sorted_ms = sorted(poll_times_ms)
+    p50 = _percentile(sorted_ms, 50.0)
+    p95 = _percentile(sorted_ms, 95.0)
+    p99 = _percentile(sorted_ms, 99.0)
+    pmax = sorted_ms[-1] if sorted_ms else None
+
+    passed = (
+        polls > 0
+        and online_count == len(init_snaps)
+        and correlated_polls_ge3 == 0
+        and severe_polls_gt50ms == 0
+    )
+
+    print("\n--- Servo Communication Diagnosis Summary ---", file=out)
+    print(f"Polls:            {polls} in {elapsed_s:.2f} s", file=out)
+    if p50 is not None and p95 is not None and p99 is not None and pmax is not None:
+        print(
+            f"Poll latency:     p50={p50:.2f} ms  p95={p95:.2f} ms  p99={p99:.2f} ms  max={pmax:.2f} ms",
+            file=out,
+        )
+    print(
+        f"Bus errors:       timeouts={timeouts}  csum_err={checksum_errors}  "
+        f"io_err={io_errors}  echo_drops={echo_drops}",
+        file=out,
+    )
+    print(
+        f"Screening:        max_drops/poll={max_drops_in_poll}  "
+        f"correlated(>=3)={correlated_polls_ge3}  severe(>50ms)={severe_polls_gt50ms}",
+        file=out,
+    )
+    drop_nonzero = {k: v for k, v in drops_by_id.items() if v > 0}
+    print(f"Drops by ID:      {drop_nonzero if drop_nonzero else 'none'}", file=out)
+    print(
+        f"Final Vin/Temp:   "
+        f"{f'{final_min_vin / 1000.0:.2f}..{final_max_vin / 1000.0:.2f} V' if final_min_vin is not None and final_max_vin is not None else 'N/A'}, "
+        f"Tmax={f'{max_temp} C' if max_temp is not None else 'N/A'}",
+        file=out,
+    )
+    print(f"Comms soak gate:  {'PASS' if passed else 'FAIL'}", file=out)
+
+    return ServoCommsDiagnosisReport(
+        passed=passed,
+        device=cfg.device,
+        baudrate=cfg.baudrate,
+        read_timeout_ms=cfg.read_timeout_ms,
+        adapter_hint=hint,
+        sysfs_info=sysfs_info,
+        host_sleep_p95_overshoot_ms=p95_jit,
+        host_sleep_max_overshoot_ms=max_jit,
+        polls=polls,
+        elapsed_s=elapsed_s,
+        poll_p50_ms=p50,
+        poll_p95_ms=p95,
+        poll_p99_ms=p99,
+        poll_max_ms=pmax,
+        timeouts=timeouts,
+        checksum_errors=checksum_errors,
+        io_errors=io_errors,
+        echo_drops=echo_drops,
+        drops_by_id=drops_by_id,
+        max_drops_in_poll=max_drops_in_poll,
+        correlated_polls_ge3=correlated_polls_ge3,
+        severe_polls_gt50ms=severe_polls_gt50ms,
+        initial_min_vin_mv=init_min_vin,
+        initial_max_vin_mv=init_max_vin,
+        final_min_vin_mv=final_min_vin,
+        final_max_vin_mv=final_max_vin,
+        max_temp_c=max_temp,
+        torque_enabled_ids=torque_on_ids,
+        burst_events=burst_events,
     )
 
 

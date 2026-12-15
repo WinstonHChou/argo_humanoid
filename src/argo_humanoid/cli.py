@@ -25,6 +25,7 @@ from .calibration.servos import (
     calibrate_servo_homing,
     capture_servo_pose,
     command_servo_pose,
+    diagnose_servo_bus,
     jog_servo,
     monitor_servos,
     probe_servos,
@@ -48,11 +49,21 @@ from .rl import (
     USD_JOINT_ORDER,
     ArgoRobotInterface,
     OnnxPolicy,
+    OnnxPolicyV32,
+    OnnxPolicyV34G,
     PolicyContract,
+    PolicyContractV32,
+    PolicyContractV34G,
     PolicyRunnerConfig,
+    PolicyRunnerV32Config,
+    PolicyRunnerV34GConfig,
     SafetyConfig,
     ZeroActionPolicy,
     run_policy,
+    run_policy_v32,
+    run_policy_v34g,
+    verify_offline_runner_v32,
+    verify_offline_runner_v34g,
 )
 from .servos import create_servo_bus
 
@@ -256,6 +267,18 @@ def _add_servo_hw_args(parser: argparse.ArgumentParser) -> None:
     grp.add_argument("--device", help="Serial device path (default from config: /dev/ttyACM0)")
     grp.add_argument("--baudrate", type=int, help="Serial baud rate (default: 115200)")
     grp.add_argument(
+        "--read-timeout-ms",
+        type=int,
+        default=None,
+        help="Per-servo serial read timeout in ms (default from config: 10)",
+    )
+    grp.add_argument(
+        "--max-retries",
+        type=int,
+        default=None,
+        help="Per-transaction retries on transient timeout/checksum errors (default from config: 0)",
+    )
+    grp.add_argument(
         "--simulate",
         action="store_true",
         help="Use hiwonder_bus C++ in-process simulator instead of serial hardware",
@@ -268,11 +291,18 @@ def _add_servo_hw_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _apply_servo_overrides(base: ServoBusConfig, args: argparse.Namespace) -> ServoBusConfig:
+    read_timeout_override = getattr(args, "read_timeout_ms", None)
+    max_retries_override = getattr(args, "max_retries", None)
     return ServoBusConfig(
         device=args.device if args.device is not None else base.device,
         baudrate=args.baudrate if args.baudrate is not None else base.baudrate,
-        read_timeout_ms=base.read_timeout_ms,
+        read_timeout_ms=(
+            int(read_timeout_override) if read_timeout_override is not None else base.read_timeout_ms
+        ),
         write_timeout_ms=base.write_timeout_ms,
+        max_retries=(
+            int(max_retries_override) if max_retries_override is not None else base.max_retries
+        ),
         low_latency=base.low_latency,
         joints=list(base.joints),
     )
@@ -328,6 +358,17 @@ def _cmd_servo_monitor(cfg: RobotConfig, args: argparse.Namespace) -> int:
             show_delta=args.delta,
         )
     return 0
+
+
+def _cmd_servo_diagnose(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    servo_cfg = _apply_servo_overrides(cfg.servos, args)
+    with create_servo_bus(servo_cfg, simulate=args.simulate, mock=args.mock) as bus:
+        report = diagnose_servo_bus(
+            bus,
+            duration_s=float(args.duration),
+            hz=float(args.hz),
+        )
+    return 0 if report.passed else 1
 
 
 def _cmd_servo_torque(cfg: RobotConfig, args: argparse.Namespace) -> int:
@@ -529,6 +570,18 @@ def _add_robot_hw_args(parser: argparse.ArgumentParser) -> None:
     grp = parser.add_argument_group("Robot hardware overrides (defaults from robot.json)")
     grp.add_argument("--device", help="Servo serial device path (default from config: /dev/ttyACM0)")
     grp.add_argument("--baudrate", type=int, help="Servo serial baud rate (default: 115200)")
+    grp.add_argument(
+        "--read-timeout-ms",
+        type=int,
+        default=None,
+        help="Per-servo serial read timeout in ms (default from config: 10)",
+    )
+    grp.add_argument(
+        "--max-retries",
+        type=int,
+        default=None,
+        help="Per-transaction retries on transient timeout/checksum errors (default from config: 0)",
+    )
     grp.add_argument("--i2c", dest="device_path", help="IMU I2C device path (default: /dev/i2c-7)")
     grp.add_argument("--imu-hz", type=float, default=None, help="IMU stream rate in Hz (default from config)")
     grp.add_argument(
@@ -961,6 +1014,239 @@ def _cmd_robot_run_policy(cfg: RobotConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_v32_contract(policy_arg: str | None) -> PolicyContractV32:
+    if policy_arg:
+        return PolicyContractV32.load(policy_arg)
+    default_candidates = (
+        Path("policies/v32_transfer/argo_sim2real_v32_30hz.json"),
+        Path("policies/argo_sim2real_v32_30hz.json"),
+        Path("externals/argo_humanoid_rl/outputs/exported/argo_sim2real_v32_30hz.json"),
+    )
+    found = next((p for p in default_candidates if p.exists()), None)
+    if found is None:
+        raise FileNotFoundError(
+            "No V3.2 policy JSON/ONNX specified and none found at "
+            "policies/v32_transfer/argo_sim2real_v32_30hz.json or policies/argo_sim2real_v32_30hz.json. "
+            "Pass --policy <path-to-argo_sim2real_v32_30hz.json>."
+        )
+    return PolicyContractV32.load(found)
+
+
+def _cmd_robot_verify_policy_v32(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    contract = _resolve_v32_contract(args.policy)
+    if contract.onnx_path is None:
+        raise ValueError(
+            f"V3.2 policy contract {contract.metadata_path} does not specify an onnx_file."
+        )
+    policy = OnnxPolicyV32(
+        contract.onnx_path,
+        expected_obs_dim=contract.obs_dim,
+        expected_action_dim=contract.action_dim,
+    )
+    try:
+        verify_offline_runner_v32(
+            cfg,
+            contract,
+            policy,
+            parity_npz_path=Path(args.parity_npz) if args.parity_npz else None,
+        )
+    finally:
+        policy.close()
+    return 0
+
+
+def _cmd_robot_run_policy_v32(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+    contract = _resolve_v32_contract(args.policy)
+    if contract.onnx_path is None:
+        raise ValueError(
+            f"V3.2 policy contract {contract.metadata_path} does not specify an onnx_file."
+        )
+    policy = OnnxPolicyV32(
+        contract.onnx_path,
+        expected_obs_dim=contract.obs_dim,
+        expected_action_dim=contract.action_dim,
+    )
+
+    mode = str(args.mode)
+    target_vx = (0.0 if mode == "stand" else 0.20) if args.vx is None else float(args.vx)
+
+    rcfg = PolicyRunnerV32Config(
+        mode=mode,  # type: ignore[arg-type]
+        target_vx=target_vx,
+        total_steps=int(args.steps),
+        walk_hold_steps=int(args.walk_hold_steps),
+        walk_plateau_steps=int(args.walk_plateau_steps),
+        standup_ms=int(args.standup_ms),
+        settle_s=float(args.settle_s),
+        action_clip=float(contract.action_clip),
+        command_time_ms=0,
+        tilt_warn_deg=float(args.tilt_warn_deg),
+        max_launch_tilt_deg=(
+            float(args.max_launch_tilt_deg) if args.max_launch_tilt_deg is not None else None
+        ),
+        allow_above_020=bool(args.allow_above_020),
+        verify_parity=not args.skip_verify,
+        parity_npz_path=Path(args.parity_npz) if args.parity_npz else None,
+        log_jsonl=Path(args.log_jsonl) if args.log_jsonl else None,
+        overwrite_log=bool(args.overwrite_log),
+    )
+
+    safety = SafetyConfig(
+        max_tilt_deg=float(args.max_tilt_deg),
+        max_step_rad=float(contract.max_step_rad),
+        disable_torque_on_exit=bool(args.execute and not args.keep_torque),
+    )
+
+    try:
+        with ArgoRobotInterface(
+            eff_cfg,
+            mock=args.mock,
+            simulate_servos=args.simulate,
+            joint_names=contract.joint_names,
+            safety=safety,
+            vel_filter_alpha=1.0,
+            imu_hz=args.imu_hz,
+        ) as robot:
+            summary = run_policy_v32(
+                robot,
+                contract,
+                policy,
+                rcfg,
+                execute=args.execute,
+                yes=args.yes,
+            )
+    finally:
+        policy.close()
+
+    if summary.safety_tripped:
+        return 1
+    if summary.aborted:
+        return 130
+    return 0
+
+
+def _resolve_v34g_contract(policy_arg: str | None) -> PolicyContractV34G:
+    if policy_arg:
+        return PolicyContractV34G.load(policy_arg)
+    default_candidates = (
+        Path("policies/v34g_transfer/argo_sim2real_v34g_30hz.json"),
+        Path("policies/exported/argo_sim2real_v34g_30hz.json"),
+    )
+    found = next((p for p in default_candidates if p.exists()), None)
+    if found is None:
+        raise FileNotFoundError(
+            "No V3.4G policy JSON/ONNX specified and none found at "
+            "policies/v34g_transfer/argo_sim2real_v34g_30hz.json. "
+            "Pass --policy <path-to-argo_sim2real_v34g_30hz.json>."
+        )
+    return PolicyContractV34G.load(found)
+
+
+def _cmd_robot_verify_policy_v34g(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    contract = _resolve_v34g_contract(args.policy)
+    if contract.onnx_path is None:
+        raise ValueError(
+            f"V3.4G policy contract {contract.metadata_path} does not specify an onnx_file."
+        )
+    policy = OnnxPolicyV34G(
+        contract.onnx_path,
+        expected_obs_dim=contract.obs_dim,
+        expected_action_dim=contract.action_dim,
+    )
+    try:
+        verify_offline_runner_v34g(
+            cfg,
+            contract,
+            policy,
+            parity_npz_path=Path(args.parity_npz) if args.parity_npz else None,
+        )
+    finally:
+        policy.close()
+    return 0
+
+
+def _cmd_robot_run_policy_v34g(cfg: RobotConfig, args: argparse.Namespace) -> int:
+    eff_cfg = _apply_robot_overrides(cfg, args)
+    contract = _resolve_v34g_contract(args.policy)
+    if contract.onnx_path is None:
+        raise ValueError(
+            f"V3.4G policy contract {contract.metadata_path} does not specify an onnx_file."
+        )
+    policy = OnnxPolicyV34G(
+        contract.onnx_path,
+        expected_obs_dim=contract.obs_dim,
+        expected_action_dim=contract.action_dim,
+    )
+
+    mode = str(args.mode)
+    target_vx = (
+        (0.0 if mode == "stand" else contract.gait_clock.qualified_plateau_m_s)
+        if args.vx is None
+        else float(args.vx)
+    )
+    total_steps = (
+        (600 if mode == "stand" else 720) if args.steps is None else int(args.steps)
+    )
+
+    rcfg = PolicyRunnerV34GConfig(
+        mode=mode,  # type: ignore[arg-type]
+        target_vx=target_vx,
+        total_steps=total_steps,
+        walk_hold_steps=int(args.walk_hold_steps),
+        walk_ramp_steps=int(args.walk_ramp_steps),
+        walk_plateau_steps=int(args.walk_plateau_steps),
+        walk_cancel_step=(
+            int(args.walk_cancel_step) if args.walk_cancel_step is not None else None
+        ),
+        standup_ms=int(args.standup_ms),
+        settle_s=float(args.settle_s),
+        action_clip=float(contract.action_clip),
+        command_time_ms=0,
+        tilt_warn_deg=float(args.tilt_warn_deg),
+        max_launch_tilt_deg=(
+            float(args.max_launch_tilt_deg) if args.max_launch_tilt_deg is not None else None
+        ),
+        verify_parity=not args.skip_verify,
+        parity_npz_path=Path(args.parity_npz) if args.parity_npz else None,
+        log_jsonl=Path(args.log_jsonl) if args.log_jsonl else None,
+        overwrite_log=bool(args.overwrite_log),
+    )
+
+    safety = SafetyConfig(
+        max_tilt_deg=float(args.max_tilt_deg),
+        max_step_rad=float(contract.max_step_rad),
+        disable_torque_on_exit=bool(args.execute and not args.keep_torque),
+    )
+
+    try:
+        with ArgoRobotInterface(
+            eff_cfg,
+            mock=args.mock,
+            simulate_servos=args.simulate,
+            joint_names=contract.joint_names,
+            safety=safety,
+            vel_filter_alpha=1.0,
+            imu_hz=args.imu_hz,
+        ) as robot:
+            summary = run_policy_v34g(
+                robot,
+                contract,
+                policy,
+                rcfg,
+                execute=args.execute,
+                yes=args.yes,
+            )
+    finally:
+        policy.close()
+
+    if summary.safety_tripped:
+        return 1
+    if summary.aborted:
+        return 130
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="argo-setup",
@@ -1111,6 +1397,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_smon.add_argument("--duration", type=float, default=None, help="Optional duration in seconds (default: until Ctrl+C)")
     p_smon.add_argument("--delta", action="store_true", help="Display delta from home (120 deg) instead of raw angle")
     p_smon.set_defaults(handler=_cmd_servo_monitor)
+
+    p_sdiag = srv_sub.add_parser(
+        "diagnose",
+        help="Read-only USB CDC-ACM sysfs check, host timer jitter check, and 30 Hz bus soak test",
+    )
+    _add_servo_hw_args(p_sdiag)
+    p_sdiag.add_argument("--duration", type=float, default=60.0, help="Soak duration in seconds (default: 60)")
+    p_sdiag.add_argument("--hz", type=float, default=30.0, help="Polling rate in Hz (default: 30)")
+    p_sdiag.set_defaults(handler=_cmd_servo_diagnose)
 
     p_strq = srv_sub.add_parser("torque", help="Enable or disable servo torque")
     _add_servo_hw_args(p_strq)
@@ -1643,6 +1938,271 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable torque, stand up to default_joint_pos, and run the 30 Hz policy loop (dry-run by default)",
     )
     p_rpol.set_defaults(handler=_cmd_robot_run_policy)
+
+    p_v32_ver = rob_sub.add_parser(
+        "verify-policy-v32",
+        help="Offline verification gate for 41-D Argo V3.2/V3.3B policies (SHA256, NPZ parity, gait clock, servo mapping; motors disabled)",
+    )
+    p_v32_ver.add_argument(
+        "--policy",
+        help=(
+            "Path to V3.2/V3.3B policy .json contract or .onnx model "
+            "(default: policies/v32_transfer/argo_sim2real_v32_30hz.json; "
+            "for V3.3B pass policies/v33b_transfer/argo_sim2real_v33b_30hz.json)"
+        ),
+    )
+    p_v32_ver.add_argument(
+        "--parity-npz",
+        help="Optional explicit path to policy .parity.npz (auto-discovered beside JSON)",
+    )
+    p_v32_ver.set_defaults(handler=_cmd_robot_verify_policy_v32)
+
+    p_rpol_v32 = rob_sub.add_parser(
+        "run-policy-v32",
+        help="Preview or run a dedicated 41-D Argo V3.2/V3.3B policy with gait clock (dry-run by default)",
+    )
+    _add_robot_hw_args(p_rpol_v32)
+    p_rpol_v32.add_argument(
+        "--policy",
+        help=(
+            "Path to V3.2/V3.3B policy .json contract or .onnx model "
+            "(default: policies/v32_transfer/argo_sim2real_v32_30hz.json; "
+            "for V3.3B pass policies/v33b_transfer/argo_sim2real_v33b_30hz.json)"
+        ),
+    )
+    p_rpol_v32.add_argument(
+        "--parity-npz",
+        help="Optional explicit path to policy .parity.npz (auto-discovered beside JSON)",
+    )
+    p_rpol_v32.add_argument(
+        "--mode",
+        choices=["stand", "walk-profile"],
+        default="stand",
+        help="Supervised test mode: 'stand' (vx=0) or 'walk-profile' (exact ramp/plateau/ramp-down; default: stand)",
+    )
+    p_rpol_v32.add_argument(
+        "--vx",
+        type=float,
+        default=None,
+        help="Plateau vx in m/s for --mode walk-profile (default: 0.0 in stand, 0.20 in walk-profile)",
+    )
+    p_rpol_v32.add_argument(
+        "--steps",
+        type=int,
+        default=600,
+        help="Number of 30 Hz control decisions (default: 600 = 20.0 s)",
+    )
+    p_rpol_v32.add_argument(
+        "--walk-hold-steps",
+        type=int,
+        default=60,
+        help=(
+            "Standing hold frames before vx ramp in --mode walk-profile "
+            "(default: 60 = 2.0 s; use 180 = 6.0 s with --steps 720 for the protected 6 s hold walk)"
+        ),
+    )
+    p_rpol_v32.add_argument(
+        "--walk-plateau-steps",
+        type=int,
+        default=30,
+        help=(
+            "Full-speed plateau frames between 30-frame ramp-up and 30-frame ramp-down in --mode walk-profile "
+            "(default: 30 = 1.0 s, stop=hold+90; use 60 = 2.0 s for extended stop=hold+120)"
+        ),
+    )
+    p_rpol_v32.add_argument(
+        "--standup-ms",
+        type=int,
+        default=1500,
+        help="Smooth move duration to default_joint_pos before starting loop in ms (default: 1500)",
+    )
+    p_rpol_v32.add_argument(
+        "--settle-s",
+        type=float,
+        default=1.0,
+        help="Settle wait at default_joint_pos before launching policy in s (default: 1.0)",
+    )
+    p_rpol_v32.add_argument(
+        "--max-tilt-deg",
+        type=float,
+        default=35.0,
+        help="Emergency-stop body tilt threshold in degrees (default: 35.0)",
+    )
+    p_rpol_v32.add_argument(
+        "--tilt-warn-deg",
+        type=float,
+        default=2.5,
+        help="Pre-launch upright tilt warning threshold in degrees (default: 2.5)",
+    )
+    p_rpol_v32.add_argument(
+        "--max-launch-tilt-deg",
+        type=float,
+        default=None,
+        help="Optional hard pre-launch upright tilt gate in degrees (e.g. 2.0); blocks launch until leveled",
+    )
+    p_rpol_v32.add_argument(
+        "--allow-above-020",
+        action="store_true",
+        help="Allow target vx > 0.20 m/s (disabled by default until 0.20 m/s logs are reviewed)",
+    )
+    p_rpol_v32.add_argument(
+        "--skip-verify",
+        action="store_true",
+        help="Skip pre-flight parity NPZ check (not recommended for hardware runs)",
+    )
+    p_rpol_v32.add_argument("--log-jsonl", help="Path to record V3.2 JSONL telemetry (will not overwrite existing file)")
+    p_rpol_v32.add_argument(
+        "--overwrite-log",
+        action="store_true",
+        help="Allow overwriting an existing --log-jsonl file",
+    )
+    p_rpol_v32.add_argument(
+        "--keep-torque",
+        action="store_true",
+        help="Keep torque ON after clean exit (Ctrl+C or safety trips still E-stop)",
+    )
+    p_rpol_v32.add_argument("--yes", action="store_true", help="Skip pre-launch confirmation prompt")
+    p_rpol_v32.add_argument(
+        "--execute",
+        action="store_true",
+        help="Enable torque, stand up to default_joint_pos, and execute the V3.2 30 Hz loop (dry-run by default)",
+    )
+    p_rpol_v32.set_defaults(handler=_cmd_robot_run_policy_v32)
+
+    p_v34g_ver = rob_sub.add_parser(
+        "verify-policy-v34g",
+        help="Offline verification gate for 43-D Argo V3.4G-Cushion policy (SHA256, 4-profile NPZ replay, preparatory clock, servo mapping; motors disabled)",
+    )
+    p_v34g_ver.add_argument(
+        "--policy",
+        help=(
+            "Path to V3.4G policy .json contract or .onnx model "
+            "(default: policies/v34g_transfer/argo_sim2real_v34g_30hz.json)"
+        ),
+    )
+    p_v34g_ver.add_argument(
+        "--parity-npz",
+        help="Optional explicit path to V3.4G .parity.npz (auto-discovered beside JSON)",
+    )
+    p_v34g_ver.set_defaults(handler=_cmd_robot_verify_policy_v34g)
+
+    p_rpol_v34g = rob_sub.add_parser(
+        "run-policy-v34g",
+        help="Preview or run the dedicated 43-D Argo V3.4G-Cushion policy with preparatory gait clock (dry-run by default)",
+    )
+    _add_robot_hw_args(p_rpol_v34g)
+    p_rpol_v34g.add_argument(
+        "--policy",
+        help=(
+            "Path to V3.4G policy .json contract or .onnx model "
+            "(default: policies/v34g_transfer/argo_sim2real_v34g_30hz.json)"
+        ),
+    )
+    p_rpol_v34g.add_argument(
+        "--parity-npz",
+        help="Optional explicit path to V3.4G .parity.npz (auto-discovered beside JSON)",
+    )
+    p_rpol_v34g.add_argument(
+        "--mode",
+        choices=["stand", "walk-profile"],
+        default="stand",
+        help="Supervised test mode: 'stand' (vx=0) or 'walk-profile' (qualified 0.18 m/s ramp/plateau/ramp-down; default: stand)",
+    )
+    p_rpol_v34g.add_argument(
+        "--vx",
+        type=float,
+        default=None,
+        help="Plateau vx in m/s for --mode walk-profile (default: 0.0 in stand, 0.18 in walk-profile; >0.18 refused)",
+    )
+    p_rpol_v34g.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Number of 30 Hz control decisions (default: 600 = 20.0 s in stand, 720 = 24.0 s in walk-profile)",
+    )
+    p_rpol_v34g.add_argument(
+        "--walk-hold-steps",
+        type=int,
+        default=180,
+        help="Initial standing hold frames before vx ramp in --mode walk-profile (default: 180 = 6.0 s)",
+    )
+    p_rpol_v34g.add_argument(
+        "--walk-ramp-steps",
+        type=int,
+        default=30,
+        help="Ramp-up and ramp-down duration in frames for --mode walk-profile (default: 30 = 1.0 s)",
+    )
+    p_rpol_v34g.add_argument(
+        "--walk-plateau-steps",
+        type=int,
+        default=30,
+        help=(
+            "Full-speed plateau frames between ramp-up and ramp-down in --mode walk-profile "
+            "(default: 30 = short 0.18 profile stop=270; use 240 for extended stop=480)"
+        ),
+    )
+    p_rpol_v34g.add_argument(
+        "--walk-cancel-step",
+        type=int,
+        default=None,
+        help="Optional zero-based decision frame to cancel vx to 0.0 (e.g. 186 for preparation cancellation test)",
+    )
+    p_rpol_v34g.add_argument(
+        "--standup-ms",
+        type=int,
+        default=1500,
+        help="Smooth move duration to default_joint_pos before starting loop in ms (default: 1500)",
+    )
+    p_rpol_v34g.add_argument(
+        "--settle-s",
+        type=float,
+        default=1.0,
+        help="Settle wait at default_joint_pos before launching policy in s (default: 1.0)",
+    )
+    p_rpol_v34g.add_argument(
+        "--max-tilt-deg",
+        type=float,
+        default=35.0,
+        help="Emergency-stop body tilt threshold in degrees (default: 35.0)",
+    )
+    p_rpol_v34g.add_argument(
+        "--tilt-warn-deg",
+        type=float,
+        default=2.5,
+        help="Pre-launch upright tilt warning threshold in degrees (default: 2.5)",
+    )
+    p_rpol_v34g.add_argument(
+        "--max-launch-tilt-deg",
+        type=float,
+        default=None,
+        help="Optional hard pre-launch upright tilt gate in degrees (e.g. 2.0); blocks launch until leveled",
+    )
+    p_rpol_v34g.add_argument(
+        "--skip-verify",
+        action="store_true",
+        help="Skip pre-flight parity NPZ check (not recommended for hardware runs)",
+    )
+    p_rpol_v34g.add_argument(
+        "--log-jsonl",
+        help="Path to record V3.4G JSONL telemetry (will not overwrite existing file)",
+    )
+    p_rpol_v34g.add_argument(
+        "--overwrite-log",
+        action="store_true",
+        help="Allow overwriting an existing --log-jsonl file",
+    )
+    p_rpol_v34g.add_argument(
+        "--keep-torque",
+        action="store_true",
+        help="Keep torque ON after clean exit (Ctrl+C or safety trips still E-stop)",
+    )
+    p_rpol_v34g.add_argument("--yes", action="store_true", help="Skip pre-launch confirmation prompt")
+    p_rpol_v34g.add_argument(
+        "--execute",
+        action="store_true",
+        help="Enable torque, stand up to default_joint_pos, and execute the V3.4G 30 Hz loop (dry-run by default)",
+    )
+    p_rpol_v34g.set_defaults(handler=_cmd_robot_run_policy_v34g)
 
     return parser
 

@@ -9,14 +9,22 @@ from .rl import (
     LoopBenchmarkResult,
     ObservationTiming,
     OnnxPolicy,
+    OnnxPolicyV32,
+    ParityVerificationReport,
     PhysicalObservation,
     PolicyContract,
+    PolicyContractV32,
     PolicyRunnerConfig,
+    PolicyRunnerV32Config,
     PolicyRunSummary,
+    PolicyRunV32Summary,
     SafetyConfig,
     SafetyViolation,
     ZeroActionPolicy,
     run_policy,
+    run_policy_v32,
+    verify_offline_runner_v32,
+    verify_policy_v32,
 )
 
 __all__ = [
@@ -31,10 +39,15 @@ __all__ = [
     "LoopBenchmarkResult",
     "ObservationTiming",
     "OnnxPolicy",
+    "OnnxPolicyV32",
+    "ParityVerificationReport",
     "PhysicalObservation",
     "PolicyContract",
+    "PolicyContractV32",
     "PolicyRunSummary",
+    "PolicyRunV32Summary",
     "PolicyRunnerConfig",
+    "PolicyRunnerV32Config",
     "RobotConfig",
     "SafetyConfig",
     "SafetyViolation",
@@ -42,6 +55,9 @@ __all__ = [
     "ZeroActionPolicy",
     "__version__",
     "run_policy",
+    "run_policy_v32",
+    "verify_offline_runner_v32",
+    "verify_policy_v32",
 ]
 
 __version__ = "0.1.0"
