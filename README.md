@@ -1,6 +1,10 @@
 # argo_humanoid
 
-Python project for physical robot bring-up, calibration, and hardware interfacing for the **Argo 10-DOF biped** targeting [`externals/argo_humanoid_rl`](externals/argo_humanoid_rl) (Isaac Lab locomotion).
+Argo is a **10-DOF biped** with five actuated joints per leg. This repository contains the Python tools for hardware bring-up, calibration and control. The [Isaac Lab project](externals/argo_humanoid_rl) handles policy training and evaluation.
+
+![Argo’s open-front USD model, the physical robot standing on hardwood, and the rear model showing the vented enclosure](docs/images/argo-platform.jpg)
+
+*The physical Argo during a stationary weight-transfer trial (center), flanked by front and rear views of its [USD model](assets/usd/robot.usda).*
 
 Hardware stack:
 - **IMU:** Adafruit BNO085 over **Jetson Orin Nano 40-pin I²C** (`/dev/i2c-7`, `0x4A`, `HINTN=gpiochip0:105`, `NRST=gpiochip0:106`) via [`externals/bno08x-linux-sdk`](externals/bno08x-linux-sdk) (`bno08x_sdk`).
@@ -39,6 +43,10 @@ argo_humanoid/
 ---
 
 ## Hardware Wiring Checklist (Jetson Orin Nano + Adafruit BNO085)
+
+![Front, side and rear photographs of Argo’s electronics bay, hip servos and vented back panel](docs/images/argo-electronics.jpg)
+
+*Left to right: the Jetson and wiring inside the torso, the hip servo mount, and the vented rear panel.*
 
 > **Why I²C only?** On the Jetson Orin Nano Dev Kit carrier board (`P3768-A04`), every 40-pin header signal except the I²C pins (3 & 5) passes through a TI `TXB0108` level shifter, which conflicts with the Adafruit breakout's `BSS138 + 10 kΩ` pull-ups on SPI and native UART. Direct I²C on `/dev/i2c-7` is the validated wiring without extra buffer hardware.
 
