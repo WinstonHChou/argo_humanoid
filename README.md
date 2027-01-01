@@ -6,6 +6,8 @@ Argo is a **10-DOF biped** with five actuated joints per leg. This repository co
 
 *The physical Argo during a stationary weight-transfer trial (center), flanked by front and rear views of its [USD model](assets/usd/robot.usda).*
 
+▶ **[Watch Argo in action on YouTube](https://youtu.be/Zesgk2-hcI8)** · MECE 4611 Robotics Studio, Winston Chou
+
 Hardware stack:
 - **IMU:** Adafruit BNO085 over **Jetson Orin Nano 40-pin I²C** (`/dev/i2c-7`, `0x4A`, `HINTN=gpiochip0:105`, `NRST=gpiochip0:106`) via [`externals/bno08x-linux-sdk`](externals/bno08x-linux-sdk) (`bno08x_sdk`).
 - **Actuators:** 10× Hiwonder Classic Serial Bus servos (IDs `11–15` right leg, `21–25` left leg on `/dev/ttyACM0`) via [`externals/hiwonder-servo-classic-sdk`](externals/hiwonder-servo-classic-sdk) (`hiwonder_bus`).
