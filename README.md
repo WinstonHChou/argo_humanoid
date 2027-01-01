@@ -1,12 +1,14 @@
-# argo_humanoid
+# ARGO — Autonomous Robot for Gait Optimization
 
-Argo is a **10-DOF biped** with five actuated joints per leg. This repository contains the Python tools for hardware bring-up, calibration and control. The [Isaac Lab project](externals/argo_humanoid_rl) handles policy training and evaluation.
+**ARGO** is a 10-DOF biped with five actuated joints per leg. I designed, built, and taught it to walk with reinforcement learning. It began as my solo project for Robotics Studio (MECE 4611) at Columbia University. The name also comes from the *Argo*, the ship that carried Jason and the Argonauts in Greek myth.
 
-![Argo’s open-front USD model, the physical robot standing on hardwood, and the rear model showing the vented enclosure](docs/images/argo-platform.jpg)
+I train policies in [Isaac Lab](https://github.com/WinstonHChou/argo_humanoid_rl), export them to ONNX, and run them on ARGO’s onboard Jetson Orin Nano. This repository contains the Python tools for hardware bring-up, calibration, and control.
 
-*The physical Argo during a stationary weight-transfer trial (center), flanked by front and rear views of its [USD model](assets/usd/robot.usda).*
+![ARGO’s open-front USD model, the physical robot standing on hardwood, and the rear model showing the vented enclosure](docs/images/argo-platform.jpg)
 
-▶ **[Watch Argo in action on YouTube](https://youtu.be/Zesgk2-hcI8)** · MECE 4611 Robotics Studio, Winston Chou
+*ARGO during a stationary weight-transfer trial (center), flanked by front and rear views of its [USD model](assets/usd/robot.usda).*
+
+▶ **[Watch ARGO in action on YouTube](https://youtu.be/Zesgk2-hcI8)** · MECE 4611 Robotics Studio, Winston Chou
 
 Hardware stack:
 - **IMU:** Adafruit BNO085 over **Jetson Orin Nano 40-pin I²C** (`/dev/i2c-7`, `0x4A`, `HINTN=gpiochip0:105`, `NRST=gpiochip0:106`) via [`externals/bno08x-linux-sdk`](externals/bno08x-linux-sdk) (`bno08x_sdk`).
@@ -46,7 +48,7 @@ argo_humanoid/
 
 ## Hardware Wiring Checklist (Jetson Orin Nano + Adafruit BNO085)
 
-![Front, side and rear photographs of Argo’s electronics bay, hip servos and vented back panel](docs/images/argo-electronics.jpg)
+![Front, side and rear photographs of ARGO’s electronics bay, hip servos and vented back panel](docs/images/argo-electronics.jpg)
 
 *Left to right: the Jetson and wiring inside the torso, the hip servo mount, and the vented rear panel.*
 
@@ -100,8 +102,8 @@ Verify SH-2 boot advertisement, firmware version, oscillator type, and current F
 uv run argo-setup imu probe
 ```
 
-### 2. Flash Argo's Mounting Orientation to FRS `0x2D3E`
-Argo's USD/RL torso frame (`assets/usd/robot.usda`, `/Robot/torso` crotch origin) is right-handed **FLU** (`+X` forward, `+Y` left, `+Z` up). The Adafruit BNO085 is physically mounted slightly forward on the crotch at `(+16.82 mm, 0, 0)` (`mounting_position_m = [0.01682, 0.0, 0.0]`) with:
+### 2. Flash ARGO's Mounting Orientation to FRS `0x2D3E`
+ARGO's USD/RL torso frame (`assets/usd/robot.usda`, `/Robot/torso` crotch origin) is right-handed **FLU** (`+X` forward, `+Y` left, `+Z` up). The Adafruit BNO085 is physically mounted slightly forward on the crotch at `(+16.82 mm, 0, 0)` (`mounting_position_m = [0.01682, 0.0, 0.0]`) with:
 
 - Sensor **`+X` → Left** (`+Y_body`)
 - Sensor **`+Y` → Up** (`+Z_body`)
@@ -113,7 +115,7 @@ This gives standard Hamilton `body ← sensor` quaternion `(w, x, y, z) = (+0.5,
 # Inspect current FRS 0x2D3E mounting on the hub
 uv run argo-setup imu mounting --show
 
-# Flash Argo's mounting from configs/robot.json (equivalent to --preset argo or --axes left up forward)
+# Flash ARGO's mounting from configs/robot.json (equivalent to --preset argo or --axes left up forward)
 uv run argo-setup imu mounting --apply-config
 ```
 
@@ -167,7 +169,7 @@ uv run argo-setup imu reset-dcd
 
 ## Phase 2: Servo Bring-up & Verification
 
-Argo uses 10 Hiwonder classic serial bus servos on `/dev/ttyACM0` (`115200` baud): IDs `11–15` (right leg) and `21–25` (left leg). All straight-standing `home_deg` targets sit at `120.0°`, with `left_hip_pitch` (ID `25`) mirrored at `sign = -1` (matching `scripts/test_baby_steps_ai.py --signs 1 1 1 1 1 -1`).
+ARGO uses 10 Hiwonder classic serial bus servos on `/dev/ttyACM0` (`115200` baud): IDs `11–15` (right leg) and `21–25` (left leg). All straight-standing `home_deg` targets sit at `120.0°`, with `left_hip_pitch` (ID `25`) mirrored at `sign = -1` (matching `scripts/test_baby_steps_ai.py --signs 1 1 1 1 1 -1`).
 
 ```bash
 # 1. Read-only bus scan, full register probe, and health/latency verification
